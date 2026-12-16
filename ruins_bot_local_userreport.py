@@ -2009,10 +2009,24 @@ def record_staff_activity(message):
 
 
 def is_ticket_channel(channel):
-    return (
-        isinstance(channel, discord.TextChannel)
-        and bool(TICKET_CHANNEL_RE.fullmatch(channel.name))
-    )
+    """Recognize tickets by their original name or their stored ticket metadata.
+
+    This keeps a ticket functional after a moderator uses !rename.
+    """
+    if not isinstance(channel, discord.TextChannel):
+        return False
+
+    if TICKET_CHANNEL_RE.fullmatch(channel.name):
+        return True
+
+    if "ticket-opener:" in (channel.topic or ""):
+        return True
+
+    row = db.execute(
+        "SELECT 1 FROM ticket_counter WHERE channel_id=? LIMIT 1",
+        (channel.id,)
+    ).fetchone()
+    return row is not None
 
 
 def get_ticket_state(channel_id):
@@ -2459,12 +2473,8 @@ async def check_repeated_moderator_pings(message):
                 )
             )
 
-            await alert_moderators(
-                message.channel,
-                "Repeated moderator pings",
-                f"{message.author.mention} has pinged moderators repeatedly in this ticket.",
-                color=discord.Color.orange()
-            )
+            # Do not alert or ping the senior moderator role for repeated pings.
+            # The member receives the in-ticket warning above instead.
 
 
 @bot.listen("on_guild_channel_create")
@@ -3118,6 +3128,68 @@ async def close_ticket_command(ctx, *, reason: str = None):
         f"[TICKETS] close ticket={channel.id} by={ctx.author.id} "
         f"dm_sent={dm_sent} log_sent={log_sent} deleted={deleted}"
     )
+
+
+@bot.command(name="rename")
+async def rename_ticket_command(ctx, *, ticket_name: str = None):
+    """Rename the current ticket. Example: !rename player-report."""
+    channel = ctx.channel
+    if not is_ticket_channel(channel):
+        await ctx.reply("Use `!rename <ticketname>` inside a ticket.", mention_author=False)
+        return
+
+    if not ticket_name or not ticket_name.strip():
+        await ctx.reply("Give the new ticket name: `!rename <ticketname>`", mention_author=False)
+        return
+
+    topic = channel.topic or ""
+    team_key = topic.split("ticket-team:", 1)[-1].split()[0] if "ticket-team:" in topic else ""
+    assigned_role_id = TICKET_TEAM_ROLE_IDS.get(team_key, 0)
+    author_role_ids = {role.id for role in getattr(ctx.author, "roles", [])}
+    is_assigned_staff = bool(assigned_role_id and assigned_role_id in author_role_ids)
+    is_moderator = bool(MODERATOR_ROLE_ID and MODERATOR_ROLE_ID in author_role_ids)
+    can_manage = (
+        ctx.author.guild_permissions.manage_channels
+        or ctx.author.guild_permissions.administrator
+    )
+
+    if not is_assigned_staff and not is_moderator and not can_manage:
+        await ctx.reply(
+            "Only the assigned ticket staff team or a moderator can rename this ticket.",
+            mention_author=False
+        )
+        return
+
+    # Discord channel names are lowercase slugs. Preserve the ticket's category emoji.
+    clean_name = unicodedata.normalize("NFKD", ticket_name).encode("ascii", "ignore").decode("ascii")
+    clean_name = re.sub(r"[^a-zA-Z0-9_-]+", "-", clean_name.lower())
+    clean_name = re.sub(r"-{2,}", "-", clean_name).strip("-_")
+    if not clean_name:
+        await ctx.reply("That name is invalid. Use letters or numbers.", mention_author=False)
+        return
+
+    emoji_match = re.match(r"^(🔴|🟠|🟡|🟢|🔵|🟣)[・-]", channel.name)
+    prefix = f"{emoji_match.group(1)}-" if emoji_match else ""
+    new_channel_name = f"{prefix}{clean_name}"[:100]
+
+    if new_channel_name == channel.name:
+        await ctx.reply("This ticket already has that name.", mention_author=False)
+        return
+
+    try:
+        await channel.edit(
+            name=new_channel_name,
+            reason=f"Ticket renamed by {ctx.author} ({ctx.author.id})"
+        )
+    except discord.Forbidden:
+        await ctx.reply("I don't have permission to rename this channel.", mention_author=False)
+        return
+    except discord.HTTPException as error:
+        print(f"[TICKETS] Could not rename ticket #{channel.name}: {error}")
+        await ctx.reply("Discord couldn't rename this ticket. Please try again.", mention_author=False)
+        return
+
+    await ctx.reply(f"Ticket renamed to **#{new_channel_name}**.", mention_author=False)
 
 
 # ==========================================
