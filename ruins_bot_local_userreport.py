@@ -1,6 +1,6 @@
 import discord
 from discord.ext import commands
-from collections import defaultdict, deque
+from collections import defaultdict, deque, Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import load_dotenv
@@ -10,10 +10,7 @@ import re
 import os
 import time
 import asyncio
-import base64
 import json
-import shutil
-import tempfile
 
 
 # ==========================================
@@ -30,7 +27,7 @@ RULES_CHANNEL_ID = 1576246737990058126
 
 # Ticket panel and six private staff-team routes (configure IDs in .env).
 TICKET_CATEGORY_ID = int(os.getenv("TICKET_CATEGORY_ID", "0"))
-TICKET_LOG_CHANNEL_ID = int(os.getenv("TICKET_LOG_CHANNEL_ID", "0"))
+TICKET_LOG_CHANNEL_ID = 1576338225964781708
 TICKET_TEAM_ROLE_IDS = {
     "pvp_support": int(os.getenv("TICKET_ROLE_PVP_ID", "0")),
     "player_reports": int(os.getenv("TICKET_ROLE_REPORTS_ID", "0")),
@@ -102,15 +99,13 @@ ANTI_NUKE_IGNORED_TICKET_CATEGORY_ID = TICKET_CATEGORY_ID
 # A moderator may restore players outside their own team, including other mods
 # and other moderators' teammates. They may not restore themselves or their team.
 REROLL_CONSOLE_CHANNEL_ID = 1576662433135595560
+PUNISHMENT_REPORT_CHANNEL_ID = 1578777881658785892
 REROLL_STAFF_LOG_CHANNEL_ID = STAFF_REVIEW_CHANNEL_ID
+REROLL_STAFF_CHAT_CHANNEL_ID = 1576578578714206268
 # Channel containing Discord-name -> Minecraft-username registrations.
 REROLL_WHITELIST_CHANNEL_ID = int(os.getenv("REROLL_WHITELIST_CHANNEL_ID", "1581259647053201489"))
-# Comma-separated Discord user IDs, e.g. REROLL_MODERATOR_IDS=123,456
-REROLL_MODERATOR_IDS = {
-    int(value.strip()) for value in os.getenv("REROLL_MODERATOR_IDS", "").split(",")
-    if value.strip().isdigit()
-}
-
+# Channel mirroring Minecraft in-game chat/death messages.
+REROLL_DEATH_LOG_CHANNEL_ID = 1580564412778160240
 REROLL_MODERATOR_TEAMS = {
     "popthelizard": {
         "popthelizard", "s_d1310", "d3fault33", "clouddstorrm_",
@@ -124,9 +119,6 @@ REROLL_MODERATOR_TEAMS = {
         "dreaddice",
     },
 }
-MAX_CLIP_BYTES = 25 * 1024 * 1024  # 25 MB
-FFMPEG_BINARY = os.getenv("FFMPEG_BINARY", "ffmpeg")
-FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
 
 SPAM_LIMIT = 5
 SPAM_WINDOW = 5
@@ -314,6 +306,7 @@ intents = discord.Intents.default()
 
 intents.message_content = True
 intents.members = True
+intents.reactions = True  # Required for whitelist approval reactions.
 intents.moderation = True  # Required for audit-log entry events.
 
 bot = commands.Bot(
@@ -952,6 +945,9 @@ async def get_registered_minecraft_username(member):
         if entry.author.bot:
             continue
         discord_key, minecraft_name = _parse_whitelist_registration(entry.content)
+        # A plain Minecraft username posted in the whitelist channel belongs to its author.
+        if not minecraft_name and re.fullmatch(r"[A-Za-z0-9_]{1,16}", (entry.content or "").strip()):
+            discord_key, minecraft_name = str(entry.author.id), entry.content.strip()
         if discord_key and discord_key in identity_keys and minecraft_name:
             matches.add(minecraft_name)
 
@@ -962,20 +958,186 @@ async def get_registered_minecraft_username(member):
     return next(iter(matches))
 
 
-async def handle_reroll_request(message):
-    """Handle @bot reroll [@discord-member] and send a safe console restore command."""
-    if not bot.user or bot.user not in message.mentions:
+async def _fetch_channel(channel_id):
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            return None
+    return channel
+
+
+async def find_latest_death_log(minecraft_username):
+    """Find the newest death message where this player is the victim."""
+    channel = bot.get_channel(REROLL_DEATH_LOG_CHANNEL_ID)
+    if channel is None:
+        channel = await bot.fetch_channel(REROLL_DEATH_LOG_CHANNEL_ID)
+
+    # Match the victim at the beginning of the bridged Minecraft chat line.
+    # Example: [UNRANKED] BlooJah was slain by [UNRANKED] 6Atomic7 using ...
+    username = re.escape(minecraft_username)
+    victim_pattern = re.compile(
+        rf"^\s*(?:\[[^\]]+\]\s*)?{username}\s+"
+        r"(?:was\s+(?:slain|killed|shot|blown\s+up|pricked|struck|drowned|"
+        r"burned|fireballed|squashed|impaled|finished|doomed|destroyed|"
+        r"pummeled|zombified|starved|suffocated|crushed|caught)|"
+        r"fell\s+|died\b|tried\s+to\s+ swim\b|hit\s+the\s+ground)"
+        , re.IGNORECASE
+    )
+
+    async for entry in channel.history(limit=5000, oldest_first=False):
+        content = (entry.content or "").replace("**", "").strip()
+        if victim_pattern.search(content):
+            return entry.created_at
+    return None
+
+
+BOARD_OF_DIRECTORS_ROLE_ID = 1581893586675306586
+
+
+async def handle_board_send_message(message):
+    """Allow Board of Directors to relay text to a mentioned channel with !send."""
+    content = message.content or ""
+    if not re.match(r"^\s*!send\b", content, re.IGNORECASE):
         return False
+
+    if not message.guild or message.author.bot:
+        return True
+
+    if not any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(message.author, "roles", [])):
+        await message.reply(
+            "Only the Board of Directors can use `!send`.",
+            mention_author=False
+        )
+        return True
+
+    if len(message.channel_mentions) != 1:
+        await message.reply("Format: `!send #channel Your message here`", mention_author=False)
+        return True
+
+    target_channel = message.channel_mentions[0]
+    match = re.match(r"^\s*!send\b\s*<#[0-9]+>\s*(.*)$", content, re.IGNORECASE | re.DOTALL)
+    outgoing = match.group(1).strip() if match else ""
+    if not outgoing:
+        await message.reply("Please include a message after the channel mention.", mention_author=False)
+        return True
+
+    if len(outgoing) > 2000:
+        await message.reply("That message is too long for Discord (maximum 2,000 characters).", mention_author=False)
+        return True
+
+    try:
+        await target_channel.send(outgoing, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[BOARD SEND] Could not send to channel {target_channel.id}: {error}")
+        await message.reply("I couldn't send that message. Check the bot's permissions in the target channel.", mention_author=False)
+        return True
+
+    await message.reply(f"Message sent to {target_channel.mention}.", mention_author=False)
+    print(f"[BOARD SEND] issuer={message.author} target_channel={target_channel.id}")
+    return True
+
+
+async def handle_board_game_command(message):
+    """Forward @Ruins SMP !command @discord-user to the Minecraft console.
+
+    Only Board of Directors members may invoke this. Mentioned Discord users
+    are resolved through the Minecraft username registration channel.
+    """
+    if message.author.bot or not message.guild:
+        return False
+
+    ruins_pinged = any(
+        getattr(role, "name", "").casefold() == "ruins smp"
+        for role in getattr(message, "role_mentions", [])
+    )
+    if not ruins_pinged:
+        return False
+
+    if not any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(message.author, "roles", [])):
+        await message.reply("Only the Board of Directors can send Minecraft console commands.", mention_author=False)
+        return True
+
+    # The ! prefix marks the start of the Minecraft command.
+    command_match = re.search(r"!(\S[^\r\n]*)", message.content)
+    if not command_match:
+        await message.reply("Format: @Ruins SMP !command @discord-user", mention_author=False)
+        return True
+
+    command = command_match.group(1).strip()
+    if not command or len(command) > 450 or "\n" in command or "\r" in command:
+        await message.reply("Please provide one Minecraft command on a single line (maximum 450 characters).", mention_author=False)
+        return True
+
+    targets = [member for member in message.mentions if bot.user is None or member.id != bot.user.id]
+    if not targets:
+        await message.reply("Mention the Discord user whose Minecraft username should be used.", mention_author=False)
+        return True
+
+    # Replace every Discord user mention in the command with that user's
+    # uniquely registered Minecraft username.
+    for target in targets:
+        try:
+            minecraft_name = await get_registered_minecraft_username(target)
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException) as error:
+            print(f"[GAME-COMMAND] Username lookup failed for {target}: {error}")
+            minecraft_name = None
+        if not minecraft_name:
+            await message.reply(
+                f"I couldn't find one unique Minecraft username for {target.mention} in the username channel.",
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            return True
+        command = command.replace(f"<@{target.id}>", minecraft_name).replace(f"<@!{target.id}>", minecraft_name)
+
+    # The command is sent without the Discord-side ! marker.
+    console = await _fetch_channel(REROLL_CONSOLE_CHANNEL_ID)
+    if console is None:
+        await message.reply("The Minecraft console channel is unavailable. Please contact staff.", mention_author=False)
+        return True
+
+    try:
+        await console.send(command, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[GAME-COMMAND] Could not submit command: {error}")
+        await message.reply("I couldn't submit the Minecraft command. Check the bot's console-channel permissions.", mention_author=False)
+        return True
+
+    await message.reply(
+        f"Minecraft command submitted: `{command}`",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+    print(f"[GAME-COMMAND] issuer={message.author} command={command!r}")
+    return True
+
+
+async def handle_reroll_request(message):
+    """Handle @Ruins SMP reroll [@player] and submit the timed IR restore."""
     if not re.search(r"\breroll\b", message.content, re.IGNORECASE):
         return False
 
-    explicit_targets = [member for member in message.mentions if member.id != bot.user.id]
+    # Accept either a direct bot mention or a mention of the "Ruins SMP" role.
+    bot_mentioned = bot.user is not None and bot.user in message.mentions
+    ruins_role_mentioned = any(
+        getattr(role, "name", "").casefold() == "ruins smp"
+        for role in getattr(message, "role_mentions", [])
+    )
+    if not (bot_mentioned or ruins_role_mentioned):
+        return False
+
+    explicit_targets = [member for member in message.mentions if not bot.user or member.id != bot.user.id]
     if len(explicit_targets) > 1:
         await message.reply("Please mention only one player to reroll.", mention_author=False)
         return True
 
     requester = message.author
-    is_moderator = requester.id in REROLL_MODERATOR_IDS
+    is_moderator = any(role.id == MODERATOR_ROLE_ID for role in getattr(requester, "roles", [])) if MODERATOR_ROLE_ID else False
+    if is_moderator and message.channel.id != REROLL_STAFF_CHAT_CHANNEL_ID:
+        await message.reply("Moderators must submit reroll requests in the staff chat channel.", mention_author=False)
+        return True
     target_member = explicit_targets[0] if explicit_targets else requester
 
     # Non-moderators can only request their own reroll. Moderators may target
@@ -1001,13 +1163,37 @@ async def handle_reroll_request(message):
         return True
 
     if is_moderator:
-        # Compare registered Minecraft identities, not just Discord IDs/names.
         if requester_mc and _reroll_name_key(requester_mc) == _reroll_name_key(target_mc):
             await message.reply("You cannot reroll your own Minecraft account.", mention_author=False)
             return True
         if not requester_mc:
             await message.reply("Your Discord account has no unique Minecraft username in the whitelist, so self-reroll protection cannot be verified. Ask an admin to fix the registration.", mention_author=False)
             return True
+
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", target_mc):
+        await message.reply("The registered Minecraft username is invalid. Ask staff to correct the whitelist entry.", mention_author=False)
+        return True
+
+    try:
+        death_at = await find_latest_death_log(target_mc)
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[REROLL] Could not read death-log channel: {error}")
+        await message.reply("I can't read the Minecraft death-log channel right now. Please contact staff.", mention_author=False)
+        return True
+
+    if death_at is None:
+        await message.reply(
+            f"I couldn't find a recent death message for **{target_mc}** in the death-log channel. No restore command was sent.",
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+        return True
+
+    elapsed = datetime.now(timezone.utc) - death_at
+    if elapsed.total_seconds() < 0:
+        await message.reply("The death-log timestamp appears to be in the future. No restore command was sent.", mention_author=False)
+        return True
+    restore_window = "1h" if elapsed.total_seconds() < 3600 else "2h"
 
     console = bot.get_channel(REROLL_CONSOLE_CHANNEL_ID)
     if console is None:
@@ -1018,21 +1204,17 @@ async def handle_reroll_request(message):
             await message.reply("The reroll console channel is unavailable. Please contact staff.", mention_author=False)
             return True
 
-    # Minecraft usernames are restricted to the official 1–16 character format,
-    # preventing user-supplied command injection into the console bridge.
-    if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", target_mc):
-        await message.reply("The registered Minecraft username is invalid. Ask staff to correct the whitelist entry.", mention_author=False)
-        return True
-
+    command = f"ir restore {target_mc} {restore_window}"
     try:
-        await console.send(f"irp restore {target_mc}", allowed_mentions=discord.AllowedMentions.none())
+        await console.send(command, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as error:
         print(f"[REROLL] Could not send restore command: {error}")
         await message.reply("I couldn't send the reroll command. Please contact staff.", mention_author=False)
         return True
 
+    age_minutes = int(elapsed.total_seconds() // 60)
     await message.reply(
-        f"Reroll command submitted for **{target_mc}**.",
+        f"Restore command submitted for **{target_mc}** (`{restore_window}`). Latest death log: <t:{int(death_at.timestamp())}:R>.",
         mention_author=False,
         allowed_mentions=discord.AllowedMentions.none()
     )
@@ -1041,10 +1223,223 @@ async def handle_reroll_request(message):
         await staff.send(
             f"🎒 **Reroll request**\nRequester: {requester.mention} (`{requester.id}`)\n"
             f"Target: {target_member.mention} (`{target_member.id}`)\nMinecraft: `{target_mc}`\n"
-            f"Type: {'moderator reroll' if is_moderator else 'self-reroll'}",
+            f"Last death: <t:{int(death_at.timestamp())}:F> ({age_minutes} minutes ago)\n"
+            f"Command: `{command}`\nType: {'moderator reroll' if is_moderator else 'self-reroll'}",
             allowed_mentions=discord.AllowedMentions.none()
         )
     return True
+
+
+# Automatic whitelist processing: users submit one Minecraft username.
+async def handle_whitelist_submission(message):
+    if message.channel.id != REROLL_WHITELIST_CHANNEL_ID:
+        return False
+    if message.author.bot or not message.guild:
+        return True
+
+    username = (message.content or "").strip()
+
+    # Only one successful username submission per Discord user.
+    # Check the channel history so this still works after bot restarts.
+    try:
+        async for previous in message.channel.history(limit=5000, before=message):
+            if previous.author.id != message.author.id:
+                continue
+            if any(
+                str(reaction.emoji) in {"✅", "☑️"}
+                and bot.user is not None
+                and any(user.id == bot.user.id async for user in reaction.users(limit=20))
+                for reaction in previous.reactions
+            ):
+                await message.add_reaction("❌")
+                print(f"[WHITELIST] Rejected second submission from {message.author}.")
+                return True
+    except discord.HTTPException as error:
+        print(f"[WHITELIST] Could not check previous submissions: {error}")
+        await message.add_reaction("❌")
+        return True
+
+    if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", username):
+        await message.add_reaction("❌")
+        print(f"[WHITELIST] Invalid username from {message.author}: {username!r}")
+        return True
+
+    try:
+        console = bot.get_channel(REROLL_CONSOLE_CHANNEL_ID) or await bot.fetch_channel(
+            REROLL_CONSOLE_CHANNEL_ID
+        )
+        await console.send(
+            f"whitelist add {username}",
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+        await message.add_reaction("✅")
+        print(f"[WHITELIST] Sent whitelist add for {username} from {message.author}.")
+    except discord.HTTPException as error:
+        print(f"[WHITELIST] Failed to send command or react: {error}")
+        try:
+            await message.add_reaction("❌")
+        except discord.HTTPException:
+            pass
+    return True
+
+
+# ==========================================
+# MODERATOR PUNISHMENT FORM
+# ==========================================
+
+def _is_configured_moderator(member):
+    return bool(MODERATOR_ROLE_ID) and any(
+        role.id == MODERATOR_ROLE_ID for role in getattr(member, "roles", [])
+    )
+
+
+def _parse_punishment_command(raw_command, minecraft_username):
+    """Allow only clear or a ban of at most 24 hours; never pass raw input to console."""
+    value = raw_command.strip().lstrip("/").strip()
+    if re.fullmatch(r"clear", value, re.IGNORECASE):
+        return f"clear {minecraft_username}", None
+
+    match = re.fullmatch(
+        r"ban\s+(\d+)\s*(d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes)",
+        value, re.IGNORECASE
+    )
+    if not match:
+        raise ValueError("Use `/ban 1 day` (maximum 1 day) or `/clear`.")
+
+    amount = int(match.group(1))
+    unit = match.group(2).lower()
+    multipliers = {
+        "d": 86400, "day": 86400, "days": 86400,
+        "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+        "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+    }
+    seconds = amount * multipliers[unit]
+    if amount <= 0 or seconds > 86400:
+        raise ValueError("Moderators can issue bans for a maximum of **1 day (24 hours)**.")
+    if seconds % 86400 == 0:
+        duration = f"{seconds // 86400}d"
+    elif seconds % 3600 == 0:
+        duration = f"{seconds // 3600}h"
+    else:
+        duration = f"{seconds // 60}m"
+    return f"ban {minecraft_username} {duration}", duration
+
+
+class PunishmentModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Issue a Minecraft Punishment", timeout=300)
+        self.minecraft_username = discord.ui.TextInput(
+            label="Minecraft Username", placeholder="Exact Minecraft username",
+            min_length=1, max_length=16
+        )
+        self.offense = discord.ui.TextInput(
+            label="Offense", placeholder="What rule was broken?",
+            style=discord.TextStyle.paragraph, max_length=500
+        )
+        self.warnings = discord.ui.TextInput(
+            label="Warnings", placeholder="Previous warnings (or None)",
+            style=discord.TextStyle.paragraph, max_length=300
+        )
+        self.punishment = discord.ui.TextInput(
+            label="Punishment", placeholder="/ban 1 day  OR  /clear",
+            max_length=40
+        )
+        self.evidence = discord.ui.TextInput(
+            label="Evidence", placeholder="Link(s) or evidence description",
+            style=discord.TextStyle.paragraph, max_length=1000
+        )
+        for item in (self.minecraft_username, self.offense, self.warnings, self.punishment, self.evidence):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild or not _is_configured_moderator(interaction.user):
+            await interaction.response.send_message("You do not have permission to issue punishments.", ephemeral=True)
+            return
+
+        username = self.minecraft_username.value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,16}", username):
+            await interaction.response.send_message("That Minecraft username is invalid.", ephemeral=True)
+            return
+        try:
+            console_command, duration = _parse_punishment_command(self.punishment.value, username)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        console = bot.get_channel(REROLL_CONSOLE_CHANNEL_ID)
+        if console is None:
+            try:
+                console = await bot.fetch_channel(REROLL_CONSOLE_CHANNEL_ID)
+            except discord.HTTPException as error:
+                print(f"[PUNISHMENT] Could not fetch console channel: {error}")
+                await interaction.response.send_message("The Minecraft console channel is unavailable. No punishment was sent.", ephemeral=True)
+                return
+
+        report_channel = bot.get_channel(PUNISHMENT_REPORT_CHANNEL_ID)
+        if report_channel is None:
+            try:
+                report_channel = await bot.fetch_channel(PUNISHMENT_REPORT_CHANNEL_ID)
+            except discord.HTTPException as error:
+                print(f"[PUNISHMENT] Could not fetch report channel: {error}")
+                await interaction.response.send_message("The punishment report channel is unavailable. No punishment was sent.", ephemeral=True)
+                return
+
+        try:
+            await console.send(console_command, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as error:
+            print(f"[PUNISHMENT] Could not send console command: {error}")
+            await interaction.response.send_message("I couldn't submit the punishment to the console.", ephemeral=True)
+            return
+
+        issued_at = datetime.now(timezone.utc)
+        embed = discord.Embed(
+            title="Minecraft Punishment Issued", color=discord.Color.orange(), timestamp=issued_at
+        )
+        embed.add_field(name="Minecraft Username", value=f"`{username}`", inline=True)
+        embed.add_field(name="Offense", value=self.offense.value.strip() or "Not specified", inline=False)
+        embed.add_field(name="Warnings", value=self.warnings.value.strip() or "Not specified", inline=False)
+        embed.add_field(name="Punishment", value=f"`{console_command}`", inline=True)
+        embed.add_field(name="Issued By", value=f"{interaction.user.mention} (`{interaction.user}`)", inline=True)
+        embed.add_field(name="Evidence", value=self.evidence.value.strip() or "Not provided", inline=False)
+        embed.add_field(name="Date", value=issued_at.strftime("%Y-%m-%d %H:%M:%S UTC"), inline=True)
+        try:
+            await report_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as error:
+            print(f"[PUNISHMENT] Console command sent but report failed: {error}")
+            await interaction.response.send_message(
+                f"Punishment command was sent, but I couldn't post the report. Command: `{console_command}`",
+                ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            f"Punishment submitted for **{username}** and report posted.", ephemeral=True
+        )
+
+
+class PunishmentFormView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=180)
+
+    @discord.ui.button(label="Open Punishment Form", style=discord.ButtonStyle.danger, emoji="📝")
+    async def open_form(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild or not _is_configured_moderator(interaction.user):
+            await interaction.response.send_message("Only moderators can open this form.", ephemeral=True)
+            return
+        await interaction.response.send_modal(PunishmentModal())
+
+
+@bot.command(name="punish")
+async def punish(ctx):
+    if not ctx.guild or not _is_configured_moderator(ctx.author):
+        await ctx.reply("Only moderators can use this command.", mention_author=False)
+        return
+    await ctx.send(
+        f"{ctx.author.mention}, click below to complete the punishment report. "
+        "The Issued By and Date fields are filled automatically.",
+        view=PunishmentFormView(),
+        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False)
+    )
 
 
 # ==========================================
@@ -1054,13 +1449,33 @@ async def handle_reroll_request(message):
 @bot.event
 async def on_message(message):
 
-    # Console bridge messages may be posted by another bot, so inspect this
-    # dedicated channel before the normal bot-message filter.
-    if message.guild and message.channel.id == REROLL_CONSOLE_CHANNEL_ID:
-        await handle_reroll_console_message(message)
+    if message.author.bot or not message.guild:
+        # Keep checking DiscordSRV's bot-authored console output for reroll logs.
+        if message.guild and message.channel.id == REROLL_CONSOLE_CHANNEL_ID and message.author.bot:
+            await handle_reroll_console_message(message)
         return
 
-    if message.author.bot or not message.guild:
+    # Track observable staff activity in tickets and the configured staff chat.
+    record_staff_activity(message)
+
+    # Board of Directors can relay messages to any channel with !send.
+    # Run this before the console-channel early return so it works everywhere.
+    if await handle_board_send_message(message):
+        return
+
+    # Board of Directors can submit Minecraft commands from any channel,
+    # including the console channel, using !command @discord-user.
+    if await handle_board_game_command(message):
+        return
+
+    # Human-authored console commands are no longer restricted, audited,
+    # broadcast, or automatically banned.
+    if message.channel.id == REROLL_CONSOLE_CHANNEL_ID:
+        return
+
+    # Whitelist channel submissions are handled automatically before other commands.
+    if message.channel.id == REROLL_WHITELIST_CHANNEL_ID:
+        await handle_whitelist_submission(message)
         return
 
     # Reroll requests are explicit bot mentions; the whitelist is read fresh
@@ -1437,14 +1852,14 @@ async def announce(ctx, ping: str, *, announcement: str):
 # ADMIN COMMAND: SEND TO ANY CHANNEL
 # ==========================================
 
-@bot.command()
+@bot.command(name="sendid")
 @commands.has_permissions(administrator=True)
-async def send(ctx, channel_id: int, *, message: str):
-    """Send a message to a channel in this server using its channel ID."""
+async def sendid(ctx, channel_id: int, *, message: str):
+    """Legacy administrator command: send to a configured channel by ID."""
 
     if not message.strip():
         await ctx.send(
-            "Please provide a message. Usage: `!send <channel_id> <message>`"
+            "Please provide a message. Usage: `!sendid <channel_id> <message>`"
         )
         return
 
@@ -1518,8 +1933,6 @@ URGENT_TICKET_CATEGORIES = {
 LOW_PRIORITY_TICKET_CATEGORIES = {
     "partnership", "staff_application", "moderator_application", "mod_application"
 }
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
-
 # In-memory queues are intentionally lightweight. Ticket state and evidence
 # request status are stored in SQLite so they survive bot restarts.
 ticket_message_queues = defaultdict(deque)
@@ -1548,6 +1961,51 @@ CREATE TABLE IF NOT EXISTS ticket_counter (
 )
 """)
 db.commit()
+
+
+# Staff activity is tracked prospectively from the updated bot's start.
+# We store message timestamps and channel type, not full message contents.
+db.execute("""
+CREATE TABLE IF NOT EXISTS staff_activity_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    activity_type TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)
+""")
+db.execute("CREATE INDEX IF NOT EXISTS idx_staff_activity_time ON staff_activity_events(guild_id, created_at)")
+db.commit()
+
+
+def is_staff_member(member):
+    role_ids = {role.id for role in getattr(member, "roles", [])}
+    configured_staff_roles = {role_id for role_id in TICKET_TEAM_ROLE_IDS.values() if role_id}
+    configured_staff_roles.update({BOARD_OF_DIRECTORS_ROLE_ID})
+    if MODERATOR_ROLE_ID:
+        configured_staff_roles.add(MODERATOR_ROLE_ID)
+    return bool(role_ids & configured_staff_roles)
+
+
+def record_staff_activity(message):
+    """Record message timestamps only; ticket-user events help calculate staff reply delays."""
+    if not message.guild or message.author.bot or message.content.lstrip().startswith("!"):
+        return
+    staff_author = is_staff_member(message.author)
+    if is_ticket_channel(message.channel):
+        activity_type = "ticket" if staff_author else "ticket_user"
+    elif message.channel.id == REROLL_STAFF_CHAT_CHANNEL_ID and staff_author:
+        activity_type = "staff_chat"
+    else:
+        return
+    db.execute(
+        "INSERT INTO staff_activity_events (guild_id,user_id,channel_id,activity_type,created_at) "
+        "VALUES (?,?,?,?,?)",
+        (message.guild.id, message.author.id, message.channel.id, activity_type,
+         message.created_at.astimezone(timezone.utc).isoformat())
+    )
+    db.commit()
 
 
 def is_ticket_channel(channel):
@@ -2009,207 +2467,6 @@ async def check_repeated_moderator_pings(message):
             )
 
 
-async def inspect_video_attachment(attachment):
-    """
-    Performs basic file checks and, when FFmpeg is installed, samples a few
-    frames for AI-assisted relevance review. It cannot prove authenticity.
-    """
-    extension = Path(attachment.filename).suffix.lower()
-
-    if extension not in VIDEO_EXTENSIONS:
-        return {
-            "accepted": False,
-            "message": "Please attach a video in MP4, MOV, WEBM, MKV, or AVI format."
-        }
-
-    if attachment.size <= 0:
-        return {"accepted": False, "message": "The uploaded video appears to be empty."}
-
-    if attachment.size > MAX_CLIP_BYTES:
-        return {
-            "accepted": False,
-            "message": "That clip is too large. Please upload a video no larger than 25 MB."
-        }
-
-    result = {
-        "accepted": True,
-        "message": "Video file format and size look acceptable.",
-        "visual_review": "Not performed; staff should review the full clip."
-    }
-
-    if ai_client is None:
-        return result
-
-    ffmpeg = shutil.which(FFMPEG_BINARY)
-    ffprobe = shutil.which(FFPROBE_BINARY)
-
-    if not ffmpeg or not ffprobe:
-        result["visual_review"] = (
-            "FFmpeg/FFprobe is not installed on the host. "
-            "Only filename and file-size checks were completed."
-        )
-        return result
-
-    try:
-        video_bytes = await attachment.read()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-            video_path = temp_path / f"submitted_clip{extension}"
-            video_path.write_bytes(video_bytes)
-
-            probe = await asyncio.create_subprocess_exec(
-                ffprobe,
-                "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(video_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            stdout, _ = await probe.communicate()
-
-            if probe.returncode != 0:
-                result["visual_review"] = (
-                    "The video could not be read by FFprobe. Staff should review it manually."
-                )
-                return result
-
-            try:
-                duration = float(stdout.decode().strip())
-            except (ValueError, TypeError):
-                duration = 0
-
-            if duration <= 0:
-                result["visual_review"] = (
-                    "Video duration could not be determined. Staff should review it manually."
-                )
-                return result
-
-            frame_data_urls = []
-
-            for index, fraction in enumerate((0.15, 0.50, 0.85)):
-                timestamp = max(0, min(duration * fraction, duration - 0.1))
-                frame_path = temp_path / f"frame_{index}.jpg"
-
-                process = await asyncio.create_subprocess_exec(
-                    ffmpeg,
-                    "-y",
-                    "-loglevel", "error",
-                    "-ss", str(timestamp),
-                    "-i", str(video_path),
-                    "-frames:v", "1",
-                    "-vf", "scale=768:-1",
-                    str(frame_path),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE
-                )
-                await process.communicate()
-
-                if process.returncode == 0 and frame_path.exists():
-                    encoded = base64.b64encode(frame_path.read_bytes()).decode("ascii")
-                    frame_data_urls.append(f"data:image/jpeg;base64,{encoded}")
-
-            if not frame_data_urls:
-                result["visual_review"] = (
-                    "No readable frames could be extracted. Staff should review the clip manually."
-                )
-                return result
-
-            content = [{
-                "type": "input_text",
-                "text": (
-                    "Review sampled frames from a Minecraft SMP report. Do not decide guilt or "
-                    "authenticity. Say whether they appear Minecraft-related and whether they "
-                    "are clear enough to understand. These are only samples. Return a valid json "
-                    "object (JSON) with keys: "
-                    "appears_minecraft_related, visible_context, quality, concerns, confidence."
-                )
-            }]
-
-            for data_url in frame_data_urls:
-                content.append({
-                    "type": "input_image",
-                    "image_url": data_url,
-                    "detail": "low"
-                })
-
-            vision_response = await ai_client.responses.create(
-                model=GROQ_VISION_MODEL,
-                input=[{"role": "user", "content": content}],
-                text={"format": {"type": "json_object"}},
-                max_output_tokens=350
-            )
-
-            visual_result = json.loads(vision_response.output_text)
-
-            result["visual_review"] = (
-                f"Sampled-frame review: appears Minecraft-related: "
-                f"{visual_result.get('appears_minecraft_related', 'unknown')}; "
-                f"visible context: {str(visual_result.get('visible_context', 'Not clear'))[:250]}; "
-                f"quality: {visual_result.get('quality', 'unknown')}; "
-                f"concerns: {str(visual_result.get('concerns', 'None noted'))[:250]}; "
-                f"confidence: {visual_result.get('confidence', 'low')}."
-            )
-
-    except Exception as error:
-        print(f"[CLIP] Video inspection failed: {error}")
-        result["visual_review"] = (
-            "Automated frame review failed. The file passed basic checks; "
-            "staff must review it manually."
-        )
-
-    return result
-
-
-async def handle_ticket_attachments(message):
-    for attachment in message.attachments:
-        extension = Path(attachment.filename).suffix.lower()
-        content_type = (attachment.content_type or "").lower()
-
-        looks_like_video = (
-            content_type.startswith("video/")
-            or extension in VIDEO_EXTENSIONS
-        )
-
-        if not looks_like_video:
-            continue
-
-        result = await inspect_video_attachment(attachment)
-
-        if not result["accepted"]:
-            await message.channel.send(
-                f"{message.author.mention}, {result['message']}",
-                allowed_mentions=discord.AllowedMentions(
-                    users=True,
-                    roles=False,
-                    everyone=False
-                )
-            )
-            continue
-
-        await message.channel.send(
-            f"{message.author.mention}, clip received. Staff will review it.",
-            allowed_mentions=discord.AllowedMentions(
-                users=True,
-                roles=False,
-                everyone=False
-            )
-        )
-
-        await alert_moderators(
-            message.channel,
-            "Video evidence submitted",
-            f"**Submitted by:** {message.author.mention}\n"
-            f"**File:** `{attachment.filename}`\n"
-            f"**Size:** {attachment.size / (1024 * 1024):.2f} MB\n"
-            f"**Basic check:** {result['message']}\n"
-            f"**AI frame review:** {result['visual_review']}\n\n"
-            "Please review the complete clip before making any decision.",
-            color=discord.Color.blue()
-        )
-
-
 @bot.listen("on_guild_channel_create")
 async def ai_ticket_channel_created(channel):
     # Ticket Tool creates a new text channel when a user opens a ticket.
@@ -2635,7 +2892,7 @@ async def ai_forget(ctx):
 async def ai_help(ctx):
     embed = discord.Embed(title="Ruins SMP AI assistant", color=discord.Color.blurple())
     embed.add_field(name="Members", value="Mention the bot in an AI chat channel to ask a question.\n`!faq <question>` — ask about server rules.\n`!ai-forget` — clear your saved chat memory here.", inline=False)
-    embed.add_field(name="Moderators", value="`!ai-summary` — summarize a ticket\n`!ai-check <text>` — review text\n`!ai-report @member` — summarize their messages here\n`!ai-investigate @member` — build an incident timeline here\n`!reload-rules` — reload the rules channel\nTicket priority names: 🔴 urgent, 🟡 medium, 🟢 low.", inline=False)
+    embed.add_field(name="Moderators", value="`!ai-summary` — summarize a ticket\n`!ai-check <text>` — review text\n`!ai-report @member` — summarize their messages here\n`!ai-investigate @member` — build an incident timeline here\n`!staffactivity [hours]` — compare staff activity\n`!userreport @member [limit]` — detailed member profile across accessible channels\n`!poll 2h single | Question | A | B` — create a poll\n`!pollhelp` — poll syntax\n`!reload-rules` — reload the rules channel\nTicket priority names: 🔴 urgent, 🟡 medium, 🟢 low.", inline=False)
     embed.set_footer(text="AI suggestions are not verdicts. Staff make all moderation decisions.")
     await ctx.send(embed=embed)
 
@@ -2686,6 +2943,86 @@ def ticket_role_overwrites(guild, opener, selected_role):
     return overwrites
 
 
+async def close_ticket_with_notification(channel, opener_id, closed_by, reason):
+    """Send branded closure DM and audit log, then delete the ticket channel."""
+    guild = channel.guild
+    opener = guild.get_member(opener_id) if guild else None
+    if opener is None and guild:
+        try:
+            opener = await guild.fetch_member(opener_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            opener = None
+
+    clean_reason = str(reason or "No reason provided.").strip()[:1000]
+    dm_sent = False
+    if opener is not None:
+        dm_embed = discord.Embed(
+            title="Your ticket has been closed",
+            description=(
+                "Our staff team has reviewed your support request and closed this ticket. "
+                "The closure details are below."
+            ),
+            color=discord.Color.from_rgb(105, 78, 160),
+            timestamp=datetime.now(timezone.utc),
+        )
+        dm_embed.set_author(name="RUINS SMP  |  SUPPORT CENTER")
+        dm_embed.add_field(name="Closing reason", value=clean_reason, inline=False)
+        dm_embed.add_field(name="Ticket", value=f"`#{channel.name}`", inline=True)
+        dm_embed.add_field(name="Closed by", value=getattr(closed_by, "mention", str(closed_by)), inline=True)
+        dm_embed.set_footer(text="Need more help? You can open a new support ticket in Ruins SMP.")
+        try:
+            await opener.send(embed=dm_embed, allowed_mentions=discord.AllowedMentions.none())
+            dm_sent = True
+        except (discord.Forbidden, discord.HTTPException):
+            dm_sent = False
+
+    log_channel = await _fetch_channel(TICKET_LOG_CHANNEL_ID)
+    log_sent = False
+    if log_channel is not None:
+        log_embed = discord.Embed(
+            title="Ticket Closed",
+            color=discord.Color.orange(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        log_embed.add_field(name="Ticket", value=f"{channel.name} (`{channel.id}`)", inline=False)
+        log_embed.add_field(name="Ticket owner", value=f"<@{opener_id}> (`{opener_id}`)", inline=True)
+        log_embed.add_field(name="Closed by", value=f"{getattr(closed_by, 'mention', str(closed_by))} (`{getattr(closed_by, 'id', 'unknown')}`)", inline=True)
+        log_embed.add_field(name="Reason", value=clean_reason, inline=False)
+        log_embed.add_field(name="Owner DM", value="Sent" if dm_sent else "Could not send (DMs disabled or user unavailable)", inline=True)
+        try:
+            await log_channel.send(embed=log_embed, allowed_mentions=discord.AllowedMentions.none())
+            log_sent = True
+        except (discord.Forbidden, discord.HTTPException) as error:
+            print(f"[TICKETS] Could not send close log: {error}")
+    else:
+        print(f"[TICKETS] Ticket log channel {TICKET_LOG_CHANNEL_ID} is missing or inaccessible.")
+
+    try:
+        await channel.delete(reason=f"Ticket closed by {closed_by}: {clean_reason[:400]}")
+        deleted = True
+    except (discord.Forbidden, discord.HTTPException) as error:
+        deleted = False
+        print(f"[TICKETS] Could not delete ticket channel {channel.id}: {error}")
+        try:
+            await channel.edit(topic=f"CLOSED | {channel.topic or ''}"[:1024])
+            if opener is not None:
+                await channel.set_permissions(
+                    opener,
+                    view_channel=True,
+                    send_messages=False,
+                    read_message_history=True,
+                    attach_files=False,
+                )
+            await channel.send(
+                f"🔒 Ticket closed by {getattr(closed_by, 'mention', str(closed_by))}.\n**Reason:** {clean_reason}",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    return dm_sent, log_sent, deleted
+
+
 class TicketCloseButton(discord.ui.Button):
     def __init__(self):
         super().__init__(
@@ -2706,6 +3043,9 @@ class TicketCloseButton(discord.ui.Button):
             opener_id = int((channel.topic or "").split("ticket-opener:", 1)[1].split()[0])
         except (IndexError, ValueError):
             pass
+        if opener_id is None:
+            await interaction.response.send_message("I couldn't identify the ticket owner.", ephemeral=True)
+            return
 
         member = interaction.user
         member_role_ids = {role.id for role in getattr(member, "roles", [])}
@@ -2718,31 +3058,402 @@ class TicketCloseButton(discord.ui.Button):
             return
 
         await interaction.response.defer(ephemeral=True)
-        if opener_id:
-            opener = channel.guild.get_member(opener_id)
-            if opener is not None:
-                await channel.set_permissions(
-                    opener,
-                    view_channel=True,
-                    send_messages=False,
-                    read_message_history=True,
-                    attach_files=False
-                )
-
-        try:
-            await channel.edit(topic=f"CLOSED | {channel.topic or ''}"[:1024])
-        except discord.HTTPException:
-            pass
-
-        # Keep the ticket channel for staff records; the opener can no longer post.
-        await channel.send("🔒 **Ticket closed.** Staff can still review this channel.", allowed_mentions=discord.AllowedMentions.none())
-        await interaction.followup.send("Ticket closed.", ephemeral=True)
+        dm_sent, log_sent, deleted = await close_ticket_with_notification(
+            channel, opener_id, member, "Closed using the ticket close button."
+        )
+        status = "Ticket deleted" if deleted else "Ticket marked closed, but channel deletion failed"
+        await interaction.followup.send(
+            f"{status}. Owner DM: {'sent' if dm_sent else 'not delivered'}. Staff log: {'sent' if log_sent else 'failed'}.",
+            ephemeral=True,
+        )
 
 
 class TicketControlsView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(TicketCloseButton())
+
+
+@bot.command(name="close")
+async def close_ticket_command(ctx, *, reason: str = None):
+    """Close and delete the current ticket, DM its opener, and log the closure."""
+    channel = ctx.channel
+    if not isinstance(channel, discord.TextChannel) or not is_ticket_channel(channel):
+        await ctx.reply("Use `!close <reason>` inside a ticket channel.", mention_author=False)
+        return
+    if not reason or not reason.strip():
+        await ctx.reply("Please provide a closing reason: `!close <reason>`", mention_author=False)
+        return
+
+    topic = channel.topic or ""
+    if topic.startswith("CLOSED |"):
+        await ctx.reply("This ticket is already closed.", mention_author=False)
+        return
+    try:
+        opener_id = int(topic.split("ticket-opener:", 1)[1].split()[0])
+    except (IndexError, ValueError):
+        await ctx.reply("I couldn't identify the ticket owner, so I didn't close this ticket.", mention_author=False)
+        return
+
+    team_key = topic.split("ticket-team:", 1)[-1].split()[0] if "ticket-team:" in topic else ""
+    assigned_role_id = TICKET_TEAM_ROLE_IDS.get(team_key, 0)
+    author_role_ids = {role.id for role in getattr(ctx.author, "roles", [])}
+    is_assigned_staff = bool(assigned_role_id and assigned_role_id in author_role_ids)
+    is_moderator = bool(MODERATOR_ROLE_ID and MODERATOR_ROLE_ID in author_role_ids)
+    if not is_assigned_staff and not is_moderator and not ctx.author.guild_permissions.manage_channels and not ctx.author.guild_permissions.administrator:
+        await ctx.reply("Only the assigned ticket staff team or a moderator with Manage Channels can close this ticket.", mention_author=False)
+        return
+
+    clean_reason = reason.strip()
+    # Remove the command message before deleting the channel, then send the
+    # branded DM + staff log and finally delete the ticket channel.
+    try:
+        await ctx.message.delete()
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    dm_sent, log_sent, deleted = await close_ticket_with_notification(
+        channel, opener_id, ctx.author, clean_reason
+    )
+    print(
+        f"[TICKETS] close ticket={channel.id} by={ctx.author.id} "
+        f"dm_sent={dm_sent} log_sent={log_sent} deleted={deleted}"
+    )
+
+
+# ==========================================
+# BOARD OF DIRECTORS: BULK TICKETS + LOCKDOWN
+# ==========================================
+
+LOCKDOWN_STATE_FILE = Path(__file__).with_name("ruins_lockdown_state.json")
+LOCKDOWN_PERMISSION_FIELDS = ("send_messages", "send_messages_in_threads", "create_public_threads", "create_private_threads")
+
+
+def board_of_directors_only(ctx):
+    return any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(ctx.author, "roles", []))
+
+
+def load_lockdown_state():
+    try:
+        with LOCKDOWN_STATE_FILE.open("r", encoding="utf-8") as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as error:
+        print(f"[LOCKDOWN] Could not read saved permission state: {error}")
+        return {}
+
+
+def save_lockdown_state(state):
+    temporary = LOCKDOWN_STATE_FILE.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(state, file, indent=2)
+    temporary.replace(LOCKDOWN_STATE_FILE)
+
+
+def overwrite_to_dict(overwrite):
+    return {name: getattr(overwrite, name) for name in discord.Permissions.VALID_FLAGS}
+
+
+def overwrite_from_dict(values):
+    return discord.PermissionOverwrite.from_pair(
+        discord.Permissions.none(), discord.Permissions.none()
+    ) if not values else discord.PermissionOverwrite(**values)
+
+
+@bot.command(name="closeall")
+async def close_all_tickets_command(ctx):
+    """Close every open Ruins ticket using the normal DM and logging workflow."""
+    if not board_of_directors_only(ctx):
+        await ctx.reply("Only the Board of Directors can use `!closeall`.", mention_author=False)
+        return
+
+    tickets = [
+        channel for channel in ctx.guild.text_channels
+        if is_ticket_channel(channel)
+        and not (channel.topic or "").startswith("CLOSED |")
+    ]
+    if not tickets:
+        await ctx.reply("There are no open tickets to close.", mention_author=False)
+        return
+
+    status = await ctx.reply(f"Closing {len(tickets)} open ticket(s)...", mention_author=False)
+    closed = failed = 0
+    for channel in tickets:
+        topic = channel.topic or ""
+        try:
+            opener_id = int(topic.split("ticket-opener:", 1)[1].split()[0])
+        except (IndexError, ValueError):
+            print(f"[TICKETS] Bulk close skipped #{channel.name}: missing ticket-opener topic.")
+            failed += 1
+            continue
+
+        try:
+            _dm_sent, _log_sent, deleted = await close_ticket_with_notification(
+                channel, opener_id, ctx.author, "All open tickets were closed by server management."
+            )
+            if deleted:
+                closed += 1
+            else:
+                failed += 1
+        except Exception as error:
+            print(f"[TICKETS] Bulk close failed for #{channel.name}: {error}")
+            failed += 1
+
+    await status.edit(content=f"Bulk ticket closure finished. Closed: **{closed}** | Failed/skipped: **{failed}**.")
+
+
+async def send_maintenance_announcement(guild):
+    """Post the maintenance notice in every text channel the bot can access."""
+    embed = discord.Embed(
+        title="🔒 RUINS SMP | SERVER MAINTENANCE",
+        description=(
+            "**This server is temporarily under maintenance.**\n\n"
+            "All channels are being locked to keep the community safe while maintenance is in progress. "
+            "Regular members will not be able to send messages until the lockdown is lifted.\n\n"
+            "Please wait for an official update from the staff team. Thank you for your patience."
+        ),
+        color=discord.Color.from_rgb(190, 145, 45),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Authorization", value="Authorized by the **Ruins SMP Board of Directors**.", inline=False)
+    embed.add_field(name="Server status", value="🟠 Maintenance in progress", inline=True)
+    embed.add_field(name="Access", value="🔐 Administrators only", inline=True)
+    embed.set_footer(text="RUINS SMP • Official Maintenance Notice")
+
+    sent = failed = 0
+    for channel in guild.text_channels:
+        try:
+            permissions = channel.permissions_for(guild.me)
+            if not (permissions.view_channel and permissions.send_messages and permissions.embed_links):
+                failed += 1
+                continue
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            sent += 1
+        except (discord.Forbidden, discord.HTTPException) as error:
+            failed += 1
+            print(f"[LOCKDOWN] Could not post maintenance notice in #{channel.name}: {error}")
+    return sent, failed
+
+
+async def dm_lockdown_staff(guild):
+    """DM Board of Directors and moderators about the maintenance lockdown."""
+    role_ids = {BOARD_OF_DIRECTORS_ROLE_ID}
+    if MODERATOR_ROLE_ID:
+        role_ids.add(MODERATOR_ROLE_ID)
+
+    recipients = {}
+    for role_id in role_ids:
+        role = guild.get_role(role_id)
+        if role is None:
+            print(f"[LOCKDOWN] Staff notification role {role_id} was not found.")
+            continue
+        for member in role.members:
+            if not member.bot:
+                recipients[member.id] = member
+
+    embed = discord.Embed(
+        title="🔒 Ruins SMP maintenance lockdown enabled",
+        description=(
+            "The server has entered maintenance lockdown. A maintenance notice was posted across accessible text channels, "
+            "and regular members are blocked from sending messages.\n\n"
+            "**Board of Directors:** use `!unlockdown` when maintenance is complete to restore the saved channel permissions."
+        ),
+        color=discord.Color.from_rgb(190, 145, 45),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.add_field(name="Authorization", value="Board of Directors", inline=True)
+    embed.add_field(name="Moderator notification", value="This DM was sent to members of the configured moderator role.", inline=False)
+    embed.set_footer(text="RUINS SMP • Staff Operations")
+
+    sent = failed = 0
+    for member in recipients.values():
+        try:
+            await member.send(embed=embed)
+            sent += 1
+        except (discord.Forbidden, discord.HTTPException) as error:
+            failed += 1
+            print(f"[LOCKDOWN] Could not DM staff member {member.id}: {error}")
+    return sent, failed
+
+
+@bot.command(name="lockdown")
+async def server_lockdown_command(ctx):
+    """Broadcast maintenance notice, notify staff, and lock every channel with messaging permissions."""
+    if not board_of_directors_only(ctx):
+        await ctx.reply("Only the Board of Directors can use `!lockdown`.", mention_author=False)
+        return
+
+    guild = ctx.guild
+    if guild is None:
+        await ctx.reply("This command can only be used inside the Ruins SMP server.", mention_author=False)
+        return
+
+    state = load_lockdown_state()
+    guild_key = str(guild.id)
+    if guild_key in state and state[guild_key].get("active"):
+        await ctx.reply("Lockdown is already active. Use `!unlockdown` to restore permissions.", mention_author=False)
+        return
+
+    progress = await ctx.reply("🔒 **Ruins SMP maintenance lockdown starting...**\nPosting the official notice and notifying staff.", mention_author=False)
+
+    notice_sent, notice_failed = await send_maintenance_announcement(guild)
+    staff_dm_sent, staff_dm_failed = await dm_lockdown_staff(guild)
+
+    # Include public and private channels. Discord category containers are not
+    # message destinations; their child channels are handled individually.
+    supported_types = (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)
+    target_channels = [channel for channel in guild.channels if isinstance(channel, supported_types)]
+
+    saved_channels = {}
+    locked = failed = 0
+    for channel in target_channels:
+        targets = [guild.default_role]
+        # Deny every non-administrator role, not just roles whose base
+        # permissions allow messaging. Category/channel overwrites can grant
+        # messaging even when the role's base permissions do not.
+        targets.extend(
+            role for role in guild.roles
+            if role != guild.default_role and not role.permissions.administrator
+        )
+        targets.extend(
+            target for target in channel.overwrites
+            if isinstance(target, discord.Member) and not target.guild_permissions.administrator
+        )
+        unique_targets = list({target.id: target for target in targets}.values())
+        channel_state = {}
+        for target in unique_targets:
+            current = channel.overwrites_for(target)
+            channel_state[str(target.id)] = {
+                "kind": "role" if isinstance(target, discord.Role) else "member",
+                "existed": target in channel.overwrites,
+                "overwrite": overwrite_to_dict(current),
+            }
+
+        saved_channels[str(channel.id)] = channel_state
+        state[guild_key] = {"active": True, "channels": saved_channels}
+        save_lockdown_state(state)
+
+        channel_failed = False
+        for target in unique_targets:
+            try:
+                current = channel.overwrites_for(target)
+                updated = discord.PermissionOverwrite(**overwrite_to_dict(current))
+                # Deny both normal channel messages and thread creation/posting.
+                updated.send_messages = False
+                updated.send_messages_in_threads = False
+                updated.create_public_threads = False
+                updated.create_private_threads = False
+                await channel.set_permissions(
+                    target,
+                    overwrite=updated,
+                    reason="Ruins SMP maintenance lockdown authorized by Board of Directors",
+                )
+            except (discord.Forbidden, discord.HTTPException, ValueError) as error:
+                channel_failed = True
+                print(
+                    f"[LOCKDOWN] Could not deny messaging in "
+                    f"#{getattr(channel, 'name', channel.id)} for "
+                    f"{getattr(target, 'name', target.id)} ({target.id}): {error}"
+                )
+
+        if channel_failed:
+            failed += 1
+        else:
+            locked += 1
+
+    state[guild_key] = {"active": True, "channels": saved_channels}
+    save_lockdown_state(state)
+
+    summary = discord.Embed(
+        title="🔒 Maintenance lockdown enabled",
+        description="Ruins SMP has been placed into maintenance lockdown.",
+        color=discord.Color.orange(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    summary.add_field(name="Channels locked", value=str(locked), inline=True)
+    summary.add_field(name="Failed", value=str(failed), inline=True)
+    summary.add_field(name="Maintenance notices", value=f"{notice_sent} sent · {notice_failed} failed", inline=False)
+    summary.add_field(name="Staff DMs", value=f"{staff_dm_sent} sent · {staff_dm_failed} failed", inline=False)
+    summary.add_field(name="Authorization", value="Board of Directors", inline=False)
+    summary.set_footer(text="Use !unlockdown to restore the saved channel permissions.")
+    await progress.edit(content=None, embed=summary)
+
+
+@bot.command(name="unlockdown")
+async def server_unlockdown_command(ctx):
+    """Restore the exact channel overwrites saved by !lockdown."""
+    if not board_of_directors_only(ctx):
+        await ctx.reply("Only the Board of Directors can use `!unlockdown`.", mention_author=False)
+        return
+
+    state = load_lockdown_state()
+    guild_key = str(ctx.guild.id)
+    guild_state = state.get(guild_key)
+    if not guild_state or not guild_state.get("active"):
+        await ctx.reply("No saved active lockdown was found for this server.", mention_author=False)
+        return
+
+    restored = failed = missing = 0
+    for channel_id, targets in guild_state.get("channels", {}).items():
+        channel = ctx.guild.get_channel(int(channel_id))
+        if not isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel, discord.StageChannel)):
+            missing += 1
+            continue
+        for target_id, saved in targets.items():
+            target_id = int(target_id)
+            try:
+                if saved.get("kind") == "role":
+                    target = ctx.guild.get_role(target_id)
+                else:
+                    # discord.py's set_permissions requires an actual Member,
+                    # not discord.Object. Fetch members that are not in cache.
+                    target = ctx.guild.get_member(target_id)
+                    if target is None:
+                        try:
+                            target = await ctx.guild.fetch_member(target_id)
+                        except discord.NotFound:
+                            target = None
+
+                if target is None:
+                    # The role/member no longer exists in this guild. Keep
+                    # going so other saved overwrites can still be restored.
+                    missing += 1
+                    continue
+
+                if not isinstance(target, (discord.Member, discord.Role)):
+                    missing += 1
+                    continue
+
+                if saved.get("existed"):
+                    await channel.set_permissions(
+                        target,
+                        overwrite=discord.PermissionOverwrite(**saved.get("overwrite", {})),
+                        reason="Restore permissions after Ruins SMP lockdown",
+                    )
+                else:
+                    await channel.set_permissions(
+                        target, overwrite=None,
+                        reason="Remove temporary Ruins SMP lockdown overwrite",
+                    )
+                restored += 1
+            except (discord.Forbidden, discord.HTTPException) as error:
+                failed += 1
+                print(f"[LOCKDOWN] Could not restore overwrite in #{channel.name} for {target_id}: {error}")
+
+    if failed == 0:
+        state.pop(guild_key, None)
+        save_lockdown_state(state)
+        result = "Lockdown disabled and saved permissions restored."
+    else:
+        # Keep the snapshot so the command can be retried for any failed restores.
+        save_lockdown_state(state)
+        result = "Some permissions could not be restored. Run `!unlockdown` again after fixing the bot's permissions."
+
+    await ctx.reply(
+        f"🔓 {result} Restored: **{restored}** | Missing channels/roles/members: **{missing}** | Failed: **{failed}**.",
+        mention_author=False,
+    )
 
 
 async def create_routed_ticket(interaction: discord.Interaction, category_key: str):
@@ -2902,7 +3613,6 @@ async def ai_ticket_message_listener(message):
 
     await check_ticket_spam(message)
     await check_repeated_moderator_pings(message)
-    await handle_ticket_attachments(message)
 
     if ai_client is not None and message.content.strip():
         schedule_ticket_analysis(message.channel)
@@ -2962,6 +3672,630 @@ async def ai_summary(ctx):
 
     await ctx.send(embed=embed)
 
+
+
+
+# ==========================================
+# STAFF ACTIVITY, MEMBER PROFILE REPORTS, POLLS
+# ==========================================
+
+def _estimated_active_minutes(timestamps, gap_minutes=10):
+    """Estimate active windows from message timestamps; this is not literal online time."""
+    if not timestamps:
+        return 0
+    timestamps = sorted(timestamps)
+    minutes = 1  # count the first observed event as a small activity block
+    for previous, current in zip(timestamps, timestamps[1:]):
+        gap = max(0, (current - previous).total_seconds() / 60)
+        minutes += min(gap, gap_minutes)
+    return int(round(minutes))
+
+
+@bot.command(name="staffactivity")
+@commands.has_permissions(manage_guild=True)
+async def staff_activity_report(ctx, hours: int = 24):
+    """Compare staff ticket and staff-chat activity over the last N hours."""
+    if hours < 1 or hours > 168:
+        await ctx.reply("Choose a period from 1 to 168 hours. Example: `!staffactivity 24`.", mention_author=False)
+        return
+
+    cutoff = datetime.now(timezone.utc) - __import__("datetime").timedelta(hours=hours)
+    rows = db.execute(
+        "SELECT user_id, channel_id, activity_type, created_at FROM staff_activity_events "
+        "WHERE guild_id=? AND created_at>=? ORDER BY created_at",
+        (ctx.guild.id, cutoff.isoformat())
+    ).fetchall()
+
+    grouped = defaultdict(lambda: {"ticket": [], "staff_chat": [], "reply_delays": []})
+    ticket_events = defaultdict(list)
+    for user_id, channel_id, activity_type, created_at in rows:
+        try:
+            stamp = datetime.fromisoformat(created_at)
+        except ValueError:
+            continue
+        if activity_type == "ticket_user":
+            ticket_events[channel_id].append((stamp, "user", user_id))
+        elif activity_type == "ticket":
+            grouped[user_id]["ticket"].append(stamp)
+            ticket_events[channel_id].append((stamp, "staff", user_id))
+        elif activity_type == "staff_chat":
+            grouped[user_id]["staff_chat"].append(stamp)
+
+    # Approximate response delay: time from the latest member message to the
+    # next staff message in the same ticket, measured only from tracked events.
+    for channel_id, events in ticket_events.items():
+        events.sort(key=lambda item: item[0])
+        latest_user_message = None
+        for stamp, event_type, user_id in events:
+            if event_type == "user":
+                latest_user_message = stamp
+            elif latest_user_message is not None:
+                delay = max(0, (stamp - latest_user_message).total_seconds() / 60)
+                grouped[user_id]["reply_delays"].append(delay)
+                latest_user_message = None
+
+    staff_members = [m for m in ctx.guild.members if not m.bot and is_staff_member(m)]
+    if not staff_members:
+        await ctx.reply("I couldn't find members with the configured staff roles.", mention_author=False)
+        return
+
+    metrics = []
+    for member in staff_members:
+        ticket_times = grouped[member.id]["ticket"]
+        chat_times = grouped[member.id]["staff_chat"]
+        ticket_minutes = _estimated_active_minutes(ticket_times)
+        chat_minutes = _estimated_active_minutes(chat_times)
+        reply_delays = grouped[member.id]["reply_delays"]
+        avg_reply = (sum(reply_delays) / len(reply_delays)) if reply_delays else None
+        metrics.append((member, len(ticket_times), ticket_minutes, len(chat_times), chat_minutes, avg_reply))
+
+    metrics.sort(key=lambda x: (x[2] + x[4], x[1] + x[3]), reverse=True)
+    lines = []
+    for member, ticket_count, ticket_minutes, chat_count, chat_minutes, avg_reply in metrics[:25]:
+        reply_text = f"{avg_reply:.1f} min avg reply" if avg_reply is not None else "no measured replies"
+        lines.append(
+            f"**{member.display_name}** — Tickets: **{ticket_minutes} min est.** "
+            f"({ticket_count} msgs; {reply_text}) | Staff chat: **{chat_minutes} min est.** ({chat_count} msgs)"
+        )
+
+    embed = discord.Embed(
+        title=f"Ruins SMP Staff Activity — Last {hours}h",
+        description="\n".join(lines)[:4000] or "No recorded activity yet.",
+        color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    active_ticket_values = [x[2] for x in metrics if x[1] > 0]
+    active_chat_values = [x[4] for x in metrics if x[3] > 0]
+    embed.add_field(
+        name="How to read this",
+        value=(
+            "Estimated active minutes are calculated from staff messages grouped into activity windows "
+            "(message gaps capped at 10 minutes). They are **not literal time spent online or working**. "
+            "No messages may mean a staff member was handling work elsewhere."
+        ),
+        inline=False
+    )
+    if active_ticket_values:
+        embed.add_field(
+            name="Comparison",
+            value=f"Ticket activity range: **{min(active_ticket_values)}–{max(active_ticket_values)} min estimated**.",
+            inline=False
+        )
+    if active_chat_values:
+        embed.add_field(
+            name="Staff chat comparison",
+            value=f"Chat activity range: **{min(active_chat_values)}–{max(active_chat_values)} min estimated**.",
+            inline=False
+        )
+    embed.set_footer(text="Tracking begins after this updated bot is online. Review context before evaluating staff.")
+    await ctx.reply(embed=embed, mention_author=False)
+
+
+@bot.command(name="userreport")
+@commands.has_permissions(manage_guild=True)
+async def detailed_user_report(ctx, member: discord.Member, limit_per_channel: int = 300):
+    """Create an AI-assisted, evidence-grounded profile from accessible server messages."""
+    if limit_per_channel < 25 or limit_per_channel > 1000:
+        await ctx.reply("Choose 25–1000 recent messages per channel. Example: `!userreport @member 300`.", mention_author=False)
+        return
+
+    status = await ctx.reply(
+        f"Building an AI profile for **{discord.utils.escape_markdown(member.display_name)}**. "
+        "Scanning accessible channels and reviewing message patterns...",
+        mention_author=False
+    )
+
+    total_messages = 0
+    scanned_channels = 0
+    skipped_channels = 0
+    channel_counts = Counter()
+    word_counts = Counter()
+    first_seen = None
+    last_seen = None
+    message_samples = []
+    max_ai_messages = 600
+    max_ai_chars = 48000
+    captured_chars = 0
+
+    ignored_words = {
+        "the", "and", "for", "that", "this", "with", "you", "your", "are", "was",
+        "have", "has", "but", "not", "what", "when", "where", "who", "how", "can",
+        "just", "from", "they", "them", "then", "there", "here", "will", "would",
+        "could", "should", "its", "it's", "im", "i'm", "i", "me", "my", "we", "our",
+        "to", "of", "in", "on", "at", "is", "it", "a", "an", "be", "as", "or",
+        "if", "so", "do", "did", "dont", "don't", "yeah", "yes", "no", "ok", "okay"
+    }
+
+    for channel in ctx.guild.text_channels:
+        permissions = channel.permissions_for(ctx.guild.me)
+        if not permissions.view_channel or not permissions.read_message_history:
+            skipped_channels += 1
+            continue
+        scanned_channels += 1
+        try:
+            async for item in channel.history(limit=limit_per_channel, oldest_first=False):
+                if item.author.id != member.id:
+                    continue
+                total_messages += 1
+                channel_counts[channel.name] += 1
+                stamp = item.created_at
+                if first_seen is None or stamp < first_seen:
+                    first_seen = stamp
+                if last_seen is None or stamp > last_seen:
+                    last_seen = stamp
+
+                content = (item.content or "").strip()
+                if content:
+                    words = re.findall(r"[a-z0-9_']{3,}", content.casefold())
+                    word_counts.update(w for w in words if w not in ignored_words and not w.isdigit())
+                    # Keep a bounded, representative text sample for the AI; never collect other users' messages.
+                    if (not content.startswith("!") and len(message_samples) < max_ai_messages
+                            and captured_chars < max_ai_chars):
+                        clean_content = re.sub(r"\s+", " ", content)
+                        clean_content = clean_content[:900]
+                        if captured_chars + len(clean_content) <= max_ai_chars:
+                            message_samples.append({
+                                "date": stamp.strftime("%Y-%m-%d"),
+                                "channel": channel.name[:80],
+                                "text": clean_content,
+                                "mentions": [m.display_name for m in item.mentions[:5]],
+                                "is_reply": item.reference is not None,
+                            })
+                            captured_chars += len(clean_content)
+        except (discord.Forbidden, discord.HTTPException):
+            skipped_channels += 1
+
+    roles = [role.mention for role in reversed(member.roles) if not role.is_default()]
+    joined = member.joined_at
+    account_created = member.created_at
+    top_channels = channel_counts.most_common(8)
+    common_words = word_counts.most_common(12)
+
+    # Local profile engine. No API, external service, model download, or network call.
+    # This combines topic classification, phrase/context signals, writing metrics,
+    # interaction metadata, and evidence samples from the target member's own messages.
+    texts = [m["text"] for m in message_samples if m.get("text")]
+    combined = "\n".join(texts).casefold()
+    tokens = re.findall(r"[a-z][a-z0-9_']{1,}", combined)
+    token_counts = Counter(tokens)
+    total_words = len(tokens)
+    avg_words = sum(len(re.findall(r"\b\w+\b", t)) for t in texts) / max(1, len(texts))
+    question_messages = sum("?" in t for t in texts)
+    exclamation_messages = sum("!" in t for t in texts)
+    emoji_messages = sum(bool(re.search(r"[^\w\s,.'!?]", t)) for t in texts)
+    uppercase_messages = sum(
+        1 for t in texts if sum(c.isalpha() for c in t) >= 8
+        and sum(c.isupper() for c in t) / max(1, sum(c.isalpha() for c in t)) > .45
+    )
+    unique_ratio = len(set(tokens)) / max(1, total_words)
+    mention_counts = Counter(name for m in message_samples for name in m.get("mentions", []))
+    reply_count = sum(bool(m.get("is_reply")) for m in message_samples)
+
+    # Topic categories use weighted phrase/word matching rather than single broad words alone.
+    topic_groups = {
+        "Minecraft / SMP": ["minecraft", "smp", "survival", "nether", "ender", "villager", "diamond", "spawn", "plugin", "plugins", "rank", "elytra", "grind", "claim", "faction"],
+        "PvP / combat": ["pvp", "fight", "duel", "combo", "sword", "axe", "crystal", "gank", "combat", "gear", "hitreg", "shield"],
+        "Building / redstone": ["building", "build", "house", "base", "redstone", "farm", "design", "decor"],
+        "Other games": ["valorant", "fortnite", "roblox", "cs2", "counter strike", "genshin", "league of legends", "rocket league", "bedwars", "hypixel"],
+        "Coding / technology": ["python", "javascript", "typescript", "code", "coding", "programming", "database", "sql", "api", "discord bot", "github", "debug", "hosting", "website", "backend", "frontend"],
+        "Community / moderation": ["moderator", "moderation", "staff", "admin", "ticket", "report", "rules", "ban", "kick", "mute", "warning", "community", "member", "role", "channel"],
+        "School / learning": ["school", "exam", "study", "class", "homework", "learn", "learning", "teacher", "math", "science", "lesson", "college"],
+        "Content / entertainment": ["youtube", "video", "stream", "music", "song", "movie", "film", "edit", "thumbnail", "tiktok", "anime", "manga", "series"],
+        "Business / projects": ["business", "saas", "freelance", "client", "marketing", "project", "product", "customer", "revenue", "startup", "pricing", "sales"],
+        "Sports / fitness": ["football", "soccer", "basketball", "gym", "workout", "fitness", "cricket", "training", "sport"],
+    }
+    topic_scores = {}
+    for topic, terms in topic_groups.items():
+        score = 0
+        matched = []
+        for term in terms:
+            hits = len(re.findall(r"(?<!\w)" + re.escape(term) + r"(?!\w)", combined))
+            if hits:
+                score += hits * (2 if " " in term else 1)
+                matched.append((term, hits))
+        if score:
+            topic_scores[topic] = {"score": score, "terms": matched}
+    ranked_topics = sorted(topic_scores.items(), key=lambda item: item[1]["score"], reverse=True)
+
+    # Sentiment/preferences are intentionally described as language signals, not facts.
+    positive_terms = ["love", "like", "enjoy", "great", "awesome", "amazing", "nice", "fun", "cool", "best", "thanks", "thank you", "appreciate", "well done", "good job"]
+    negative_terms = ["hate", "dislike", "annoying", "boring", "terrible", "unfair", "broken", "useless", "doesn't work", "dont work", "not working", "worst", "trash"]
+    humour_terms = ["lol", "lmao", "lmfao", "rofl", "haha", "hahaha", "jk", "joking", "😂", "😭", "💀", "🤣", "bro", "bruh"]
+    help_terms = ["help", "here's how", "try this", "you can", "fixed", "solution", "explained", "guide", "i can help", "let me know"]
+    disagreement_terms = ["i disagree", "you're wrong", "you are wrong", "that's not", "that is not", "not true", "stop doing", "shut up"]
+    def phrase_count(phrases):
+        return sum(combined.count(term.casefold()) for term in phrases)
+    positive_hits = phrase_count(positive_terms)
+    negative_hits = phrase_count(negative_terms)
+    humour_hits = phrase_count(humour_terms)
+    help_hits = phrase_count(help_terms)
+    disagreement_hits = phrase_count(disagreement_terms)
+
+    def matching_examples(phrases, limit=3):
+        results = []
+        for message in texts:
+            lower = message.casefold()
+            if any(term.casefold() in lower for term in phrases):
+                clean = re.sub(r"\s+", " ", message).strip()
+                if clean and clean not in results:
+                    results.append(clean[:180])
+            if len(results) >= limit:
+                break
+        return results
+
+    def general_examples(limit=4):
+        candidates = [t.strip() for t in texts if len(t.strip()) >= 18 and not t.strip().startswith(("!", "/"))]
+        # Prefer representative medium-length authored messages, not the longest message alone.
+        candidates.sort(key=lambda t: abs(len(t) - 110))
+        return [re.sub(r"\s+", " ", t)[:180] for t in candidates[:limit]]
+
+    def bullets(items, fallback="Not enough evidence in this sample."):
+        return "\n".join("• " + str(item) for item in items if item) or fallback
+
+    if not texts:
+        profile = {}
+    else:
+        topic_names = [name for name, _ in ranked_topics]
+        topic_summary = ", ".join(
+            f"{name} ({data['score']} signals)" for name, data in ranked_topics[:5]
+        ) or "No clear recurring topic cluster detected."
+
+        communication = []
+        if avg_words < 8:
+            communication.append(f"Usually writes brief messages (about {avg_words:.1f} words per message on average).")
+        elif avg_words < 22:
+            communication.append(f"Usually writes medium-length messages (about {avg_words:.1f} words on average).")
+        else:
+            communication.append(f"Often writes longer messages (about {avg_words:.1f} words on average).")
+        if question_messages / len(texts) >= .15:
+            communication.append(f"Asks questions in {question_messages} of {len(texts)} sampled messages.")
+        if exclamation_messages / len(texts) >= .15:
+            communication.append("Uses emphatic punctuation regularly.")
+        if emoji_messages / len(texts) >= .15:
+            communication.append("Uses emojis or expressive symbols regularly.")
+        if uppercase_messages / len(texts) >= .10:
+            communication.append("Sometimes uses all-caps emphasis.")
+        if unique_ratio >= .55 and total_words >= 100:
+            communication.append("Uses a relatively varied vocabulary in this sample.")
+        elif unique_ratio <= .28 and total_words >= 100:
+            communication.append("Reuses a fairly small set of words; this can be normal in short, casual chat.")
+
+        humour = []
+        if humour_hits >= 5:
+            humour.append("Meme-style slang, laughter markers, or humour signals appear repeatedly.")
+        elif humour_hits >= 2:
+            humour.append("Some casual humour/slang signals appear, but the pattern is not strong.")
+        else:
+            humour.append("Not enough repeated evidence to identify a consistent humour style.")
+        humour_examples = matching_examples(["lol", "lmao", "haha", "jk", "😂", "😭", "💀"], 2)
+        if humour_examples:
+            humour.append("Examples: " + " | ".join(f'“{x}”' for x in humour_examples))
+
+        social = []
+        if mention_counts:
+            social.append("Most frequently mentioned members: " + ", ".join(f"{name} ({count})" for name, count in mention_counts.most_common(5)) + ".")
+        if reply_count:
+            social.append(f"{reply_count} sampled messages were replies to another message.")
+        if help_hits >= 2:
+            social.append("Some messages contain help-oriented or solution-sharing phrases.")
+        if disagreement_hits >= 2:
+            social.append("Some disagreement/correction language appears; the original context matters.")
+        if not social:
+            social.append("Not enough reply/mention evidence to describe interaction patterns confidently.")
+
+        likes = []
+        if positive_hits:
+            likes.append(f"Positive/preference phrases appeared {positive_hits} time(s) in the sample.")
+        if topic_names:
+            likes.append("Repeated discussion interests include: " + ", ".join(topic_names[:5]) + ". A topic mention is not proof of a hobby.")
+        if not likes:
+            likes.append("No clear repeated preference signal was detected.")
+
+        dislikes = []
+        if negative_hits:
+            dislikes.append(f"Negative/frustration phrases appeared {negative_hits} time(s); they may refer to situations or game mechanics rather than personal dislikes.")
+        neg_examples = matching_examples(["hate", "annoying", "boring", "unfair", "broken", "doesn't work", "dont work", "trash"], 2)
+        if neg_examples:
+            dislikes.extend(f'Example: “{x}”' for x in neg_examples)
+        if not dislikes:
+            dislikes.append("No repeated complaint pattern was detected by the local phrase checks.")
+
+        positive_examples = matching_examples(["thanks", "thank you", "appreciate", "good job", "nice", "well done"], 2)
+        strengths = []
+        if help_hits >= 2:
+            strengths.append("Uses help-oriented or solution-sharing language in multiple messages.")
+        if positive_hits >= 2:
+            strengths.append("Uses appreciative or encouraging language in multiple messages.")
+        if positive_examples:
+            strengths.extend(f'Example: “{x}”' for x in positive_examples)
+        if not strengths:
+            strengths.append("The sample does not provide enough evidence to identify a recurring positive contribution pattern.")
+
+        friction = []
+        if disagreement_hits >= 2:
+            friction.append("Repeated disagreement/correction phrases appear; this does not by itself mean the member is hostile.")
+        if negative_hits >= 4:
+            friction.append("Frustration language appears several times. Review what it refers to before drawing conclusions.")
+        if not friction:
+            friction.append("No strong recurring friction signal was detected by these phrase checks.")
+
+        examples = general_examples(4)
+        confidence_level = "Moderate" if len(texts) >= 100 else "Low-to-moderate" if len(texts) >= 25 else "Low"
+        profile = {
+            "overall_impression": bullets([
+                f"The scan found {total_messages} messages by this member in {len(channel_counts)} channel(s).",
+                f"Most repeated topic signals: {topic_summary}",
+                "This describes visible server-chat patterns, not the member's complete personality."
+            ]),
+            "personality_tendencies": bullets([
+                "A person's stable personality cannot be reliably determined from Discord messages alone.",
+                ("The sample suggests a casual / expressive chat style." if humour_hits >= 2 or emoji_messages / len(texts) >= .15 else "The sample does not provide strong evidence for a distinctive personality style."),
+                ("Some solution-sharing language is present." if help_hits >= 2 else "There is not enough repeated evidence to assess helpfulness or leadership tendencies.")
+            ]),
+            "communication_style": bullets(communication),
+            "humour_style": bullets(humour),
+            "interests_and_hobbies": bullets([f"{name}: {data['score']} keyword/phrase signals" for name, data in ranked_topics[:6]]),
+            "gaming_preferences": bullets([f"{name}: {topic_scores[name]['score']} signals" for name in topic_names if name in {"Minecraft / SMP", "PvP / combat", "Building / redstone", "Other games"}]),
+            "likes_and_preferences": bullets(likes),
+            "dislikes_and_frustrations": bullets(dislikes),
+            "social_behaviour": bullets(social),
+            "recurring_topics": bullets([f"{name}: {data['score']} signals; matched terms: {', '.join(term for term, _ in data['terms'][:6])}" for name, data in ranked_topics[:6]]),
+            "community_participation": bullets([f"Most active in #{name}: {count} messages." for name, count in top_channels[:5]] + ([f"{reply_count} sampled messages were replies."] if reply_count else [])),
+            "strengths_and_positive_patterns": bullets(strengths),
+            "possible_friction_points": bullets(friction),
+            "engagement_patterns": bullets([
+                f"Average sampled message length: {avg_words:.1f} words.",
+                f"Questions in {question_messages}/{len(texts)} messages; expressive symbols in {emoji_messages}/{len(texts)} messages.",
+                f"Vocabulary variety: {unique_ratio:.0%} unique words in the token sample.",
+                f"Most active channels: {', '.join(f'#{n} ({c})' for n, c in top_channels[:3]) or 'none'}"
+            ]),
+            "how_to_communicate_with_them": bullets([
+                "Use the topic and channel context rather than assuming a fixed personality.",
+                ("A concise first response may fit their generally brief messages." if avg_words < 10 else "Give enough context to match their medium/longer messages."),
+                "Adjust based on how they respond; this is only a practical suggestion."
+            ]),
+            "evidence_and_examples": bullets([f'“{x}”' for x in examples]),
+            "confidence_and_limitations": bullets([
+                f"{confidence_level} confidence for recurring topics/writing patterns based on {len(texts)} sampled messages.",
+                "Low confidence for likes, dislikes, humour, and social interpretations; phrase checks can misread sarcasm and context.",
+                "The engine uses hand-written Python rules and keyword/phrase matching, not a trained language model.",
+                f"Scanned {scanned_channels} accessible channels; {skipped_channels} channels were skipped or inaccessible."
+            ]),
+            "things_not_to_assume": bullets([
+                "Do not infer health, religion, politics, sexuality, ethnicity, exact age, location, offline identity, or motives.",
+                "Do not use this report alone to punish, rank, or make moderation decisions.",
+                "A topic mention, joke, argument, or one message does not establish a stable trait or preference."
+            ])
+        }
+
+    def _report_text(value, fallback="Not enough evidence in the scanned messages."):
+        if value is None:
+            return fallback
+        if isinstance(value, list):
+            value = "\n".join(f"• {str(x)}" for x in value)
+        result = str(value).strip()
+        return result[:950] if result else fallback
+
+    first_embed = discord.Embed(
+        title=f"Local Member Profile — {member.display_name}",
+        description=(
+            "An offline analysis of this member's visible server messages. "
+            "Patterns are estimates, not verified personality facts or diagnoses."
+        ),
+        color=discord.Color.blurple(),
+        timestamp=datetime.now(timezone.utc)
+    )
+    first_embed.set_thumbnail(url=member.display_avatar.url)
+    first_embed.set_footer(text="Local Python analysis only — no Groq/API request is used for this report.")
+    first_embed.add_field(name="Member", value=f"{member.mention}\nID: `{member.id}`", inline=True)
+    first_embed.add_field(
+        name="Server / account dates",
+        value=(
+            f"Joined: {f'<t:{int(joined.timestamp())}:D>' if joined else 'Unavailable'}\n"
+            f"Account created: <t:{int(account_created.timestamp())}:D>"
+        ),
+        inline=True
+    )
+    first_embed.add_field(
+        name="Scan coverage",
+        value=(
+            f"Messages found: **{total_messages}**\n"
+            f"Channels scanned: **{scanned_channels}** | Skipped: **{skipped_channels}**\n"
+            f"Locally analysed sample: **{len(texts)}** messages\n"
+            f"Limit: **{limit_per_channel}** recent messages per channel"
+        ),
+        inline=False
+    )
+    first_embed.add_field(name="Roles", value=", ".join(roles)[:1000] if roles else "No assigned roles", inline=False)
+    first_embed.add_field(
+        name="Most active channels",
+        value="\n".join(f"• #{name}: **{count}** messages" for name, count in top_channels) or "No messages found",
+        inline=True
+    )
+    first_embed.add_field(
+        name="Recurring vocabulary",
+        value=", ".join(f"`{word}` ({count})" for word, count in common_words) or "No text messages found",
+        inline=True
+    )
+    first_embed.add_field(
+        name="Activity window",
+        value=(
+            f"Oldest found: {f'<t:{int(first_seen.timestamp())}:R>' if first_seen else 'None'}\n"
+            f"Newest found: {f'<t:{int(last_seen.timestamp())}:R>' if last_seen else 'None'}"
+        ),
+        inline=False
+    )
+
+    profile_sections = [
+        ("Overall impression", "overall_impression"),
+        ("Personality signals (cautious)", "personality_tendencies"),
+        ("Communication style", "communication_style"),
+        ("Humour style", "humour_style"),
+        ("Interests and hobbies", "interests_and_hobbies"),
+        ("Gaming preferences", "gaming_preferences"),
+        ("Likes and preferences", "likes_and_preferences"),
+        ("Dislikes and frustrations", "dislikes_and_frustrations"),
+        ("Social behaviour", "social_behaviour"),
+        ("Recurring topics", "recurring_topics"),
+        ("Community participation", "community_participation"),
+        ("Strengths and positive patterns", "strengths_and_positive_patterns"),
+        ("Possible friction points", "possible_friction_points"),
+        ("Engagement patterns", "engagement_patterns"),
+        ("How to communicate with them", "how_to_communicate_with_them"),
+        ("Evidence and examples", "evidence_and_examples"),
+        ("Confidence and limitations", "confidence_and_limitations"),
+        ("What not to assume", "things_not_to_assume"),
+    ]
+    await status.edit(content=None, embed=first_embed)
+    for page_index in range(0, len(profile_sections), 6):
+        page_sections = profile_sections[page_index:page_index + 6]
+        page_number = (page_index // 6) + 1
+        profile_embed = discord.Embed(
+            title=f"Local Member Profile — Analysis {page_number}/3",
+            color=discord.Color.blurple(),
+            timestamp=datetime.now(timezone.utc)
+        )
+        for field_name, key in page_sections:
+            profile_embed.add_field(name=field_name, value=_report_text(profile.get(key)), inline=False)
+        profile_embed.set_footer(text="Local heuristic analysis. Review original message context before moderation decisions.")
+        await ctx.send(embed=profile_embed)
+
+class PollOptionButton(discord.ui.Button):
+    def __init__(self, index, option, poll_view):
+        super().__init__(
+            label=option[:80],
+            style=discord.ButtonStyle.primary,
+            custom_id=f"ruins_poll_{poll_view.poll_id}_{index}"
+        )
+        self.index = index
+        self.poll_view = poll_view
+
+    async def callback(self, interaction: discord.Interaction):
+        view = self.poll_view
+        if view.closed:
+            await interaction.response.send_message("This poll has ended.", ephemeral=True)
+            return
+
+        selected = view.votes.setdefault(interaction.user.id, set())
+        if view.multiple:
+            if self.index in selected:
+                selected.remove(self.index)
+            else:
+                selected.add(self.index)
+        else:
+            if self.index in selected:
+                selected.clear()
+            else:
+                selected.clear()
+                selected.add(self.index)
+
+        await interaction.response.edit_message(embed=view.make_embed(), view=view)
+
+
+class PollView(discord.ui.View):
+    def __init__(self, question, options, multiple, duration_seconds, creator_id):
+        super().__init__(timeout=duration_seconds)
+        self.question = question
+        self.options = options
+        self.multiple = multiple
+        self.creator_id = creator_id
+        self.poll_id = int(time.time() * 1000)
+        self.votes = {}
+        self.closed = False
+        self.message = None
+        for index, option in enumerate(options):
+            self.add_item(PollOptionButton(index, option, self))
+
+    def make_embed(self):
+        counts = [0] * len(self.options)
+        for choices in self.votes.values():
+            for index in choices:
+                counts[index] += 1
+        total = sum(counts)
+        lines = []
+        for index, (option, count) in enumerate(zip(self.options, counts)):
+            percent = (count / total * 100) if total else 0
+            lines.append(f"**{index + 1}. {option}** — {count} vote(s) ({percent:.1f}%)")
+        embed = discord.Embed(
+            title="📊 " + self.question[:240],
+            description="\n".join(lines),
+            color=discord.Color.blurple()
+        )
+        embed.add_field(name="Voting mode", value="Multiple choices" if self.multiple else "One choice per person", inline=True)
+        embed.add_field(name="Total voters", value=str(len(self.votes)), inline=True)
+        embed.set_footer(text="Click an option to vote. Click your selected option again to remove your vote.")
+        return embed
+
+    async def on_timeout(self):
+        self.closed = True
+        for item in self.children:
+            item.disabled = True
+        if self.message:
+            try:
+                embed = self.make_embed()
+                embed.title = "🔒 " + self.question[:235] + " — Poll ended"
+                embed.set_footer(text="Voting has closed. Final results are shown above.")
+                await self.message.edit(embed=embed, view=self)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
+
+@bot.command(name="poll")
+@commands.has_permissions(manage_messages=True)
+async def create_poll(ctx, duration: str, mode: str, *, poll_body: str):
+    """Usage: !poll 2h single | Question | Option 1 | Option 2"""
+    match = re.fullmatch(r"(\d{1,3})h", duration.strip().lower())
+    if not match:
+        await ctx.reply("Duration must be hours, e.g. `!poll 2h single | Question | Yes | No`.", mention_author=False)
+        return
+    hours = int(match.group(1))
+    if hours < 1 or hours > 168:
+        await ctx.reply("Poll duration must be between 1 and 168 hours.", mention_author=False)
+        return
+    mode = mode.casefold()
+    if mode not in {"single", "multiple", "multi"}:
+        await ctx.reply("Choose `single` or `multiple` voting.", mention_author=False)
+        return
+
+    parts = [part.strip() for part in poll_body.split("|") if part.strip()]
+    if len(parts) < 3 or len(parts) > 6:
+        await ctx.reply("Provide a question and 2–5 options separated by `|`.", mention_author=False)
+        return
+    question, options = parts[0], parts[1:]
+    view = PollView(question, options, mode in {"multiple", "multi"}, hours * 3600, ctx.author.id)
+    message = await ctx.send(embed=view.make_embed(), view=view)
+    view.message = message
+
+
+@bot.command(name="pollhelp")
+async def poll_help(ctx):
+    await ctx.reply(
+        "**Poll format**\n"
+        "`!poll 2h single | Question | Option 1 | Option 2`\n"
+        "`!poll 5h multiple | Question | Option 1 | Option 2 | Option 3`\n"
+        "Duration: 1–168 hours. Choose 2–5 options. Staff with Manage Messages can create polls.",
+        mention_author=False
+    )
 
 
 # ==========================================
