@@ -2422,13 +2422,8 @@ async def check_ticket_spam(message):
                 )
             )
 
-            await alert_moderators(
-                message.channel,
-                "Repeated ticket messages",
-                f"{message.author.mention} sent 6 or more messages within 10 seconds. "
-                "Please review the conversation.",
-                color=discord.Color.orange()
-            )
+            # Fast typing is handled with a private-in-ticket reminder only.
+            # Do not alert or ping senior moderators for message frequency.
 
 
 async def check_repeated_moderator_pings(message):
