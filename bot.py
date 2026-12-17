@@ -1114,6 +1114,85 @@ async def handle_board_game_command(message):
     return True
 
 
+async def handle_bulk_15m_restore(message):
+    """Submit the approved fixed list of 15-minute restores to the console."""
+    if message.author.bot or not message.guild:
+        return False
+    if not re.search(r"\brestore\s+all\b", message.content or "", re.IGNORECASE):
+        return False
+    ruins_pinged = any(
+        getattr(role, "name", "").casefold() == "ruins smp"
+        for role in getattr(message, "role_mentions", [])
+    )
+    if not ruins_pinged:
+        return False
+    if not any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(message.author, "roles", [])):
+        await message.reply("Only the Board of Directors can run the bulk restore.", mention_author=False)
+        return True
+
+    console = await _fetch_channel(REROLL_CONSOLE_CHANNEL_ID)
+    if console is None:
+        await message.reply("The Minecraft console channel is unavailable.", mention_author=False)
+        return True
+
+    usernames = [
+        '+Land',
+        'Rowletboi223',
+        '3Ziko',
+        'AdammMC',
+        'alpinedumbo',
+        'bIast_zz',
+        'Bunnynr0',
+        'catdox',
+        'ClubPenguin4LIFE',
+        'CorruptRenyan',
+        'Crims0n_Sky',
+        'Crispy46',
+        'DinliTv',
+        'FullOnVeLocity',
+        'grandlotus1933',
+        'IamaWell',
+        'ImFlux_',
+        'ImNyxq_',
+        'JortBaldTheBird_',
+        'Leanderthalerr',
+        'M1dnvght0_',
+        'Parasatyle',
+        'RottedShadow',
+        'sultan20m20sul',
+        'Taxai',
+        'TheFrojo',
+        'Thehillswatcher6',
+        'Tryhard_pro',
+        'xzkuri',
+        'Ynnika',
+        'zencvx',
+        'Zluft',
+    ]
+    sent = 0
+    try:
+        for username in usernames:
+            await console.send(
+                f"ir restore {username} 15m",
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            sent += 1
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[BULK RESTORE] Failed after {sent} commands: {error}")
+        await message.reply(
+            f"Bulk restore stopped after {sent}/{len(usernames)} commands. Check console permissions.",
+            mention_author=False
+        )
+        return True
+
+    await message.reply(
+        f"Submitted all {sent} restore commands to the console channel.",
+        mention_author=False
+    )
+    print(f"[BULK RESTORE] issuer={message.author} submitted={sent}")
+    return True
+
+
 async def handle_reroll_request(message):
     """Handle @Ruins SMP reroll [@player] and submit the timed IR restore."""
     if not re.search(r"\breroll\b", message.content, re.IGNORECASE):
@@ -1461,6 +1540,10 @@ async def on_message(message):
     # Board of Directors can relay messages to any channel with !send.
     # Run this before the console-channel early return so it works everywhere.
     if await handle_board_send_message(message):
+        return
+
+    # Board of Directors can submit the fixed 15m restore batch with @Ruins SMP restore all.
+    if await handle_bulk_15m_restore(message):
         return
 
     # Board of Directors can submit Minecraft commands from any channel,
