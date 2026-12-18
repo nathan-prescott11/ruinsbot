@@ -3633,7 +3633,7 @@ async def server_lockdown_command(ctx):
 
 @bot.command(name="cleanuplockdown")
 async def cleanup_lockdown_command(ctx):
-    """Delete this bot's lockdown notice only when it appears in the latest 10 messages per text channel."""
+    """Check the 10 newest messages in every text channel and delete this bot's lockdown notices."""
     if not board_of_directors_only(ctx):
         await ctx.reply("Only the Board of Directors can use `!cleanuplockdown`.", mention_author=False)
         return
@@ -3642,40 +3642,72 @@ async def cleanup_lockdown_command(ctx):
         await ctx.reply("This command can only be used inside the Ruins SMP server.", mention_author=False)
         return
 
-    notice_title = "🔒 RUINS SMP | SERVER MAINTENANCE"
-    deleted = skipped = failed = 0
+    if bot.user is None or ctx.guild.me is None:
+        await ctx.reply("The bot is not fully ready. Try again in a moment.", mention_author=False)
+        return
 
+    notice_title = "🔒 RUINS SMP | SERVER MAINTENANCE"
+    notice_footer = "RUINS SMP • Official Maintenance Notice"
+    deleted = skipped = failed = scanned = 0
+
+    # Each channel gets its own 10-message window; this is not a 10-message
+    # limit shared across the whole server.
     for channel in ctx.guild.text_channels:
         try:
-            # Inspect only the 10 newest messages in each text channel.
+            permissions = channel.permissions_for(ctx.guild.me)
+            if not (permissions.view_channel and permissions.read_message_history):
+                skipped += 1
+                print(f"[LOCKDOWN CLEANUP] Missing view/read-history permission in #{channel.name}")
+                continue
+
+            scanned += 1
             async for message in channel.history(limit=10, oldest_first=False):
-                if message.author.id != bot.user.id:
+                if message.author.id != bot.user.id or not message.embeds:
                     continue
 
-                is_lockdown_notice = any(
-                    embed.title == notice_title
-                    and (embed.footer.text or "") == "RUINS SMP • Official Maintenance Notice"
-                    for embed in message.embeds
-                )
+                is_lockdown_notice = False
+                for embed in message.embeds:
+                    title = (embed.title or "").strip()
+                    footer = (embed.footer.text or "").strip() if embed.footer else ""
+                    if title == notice_title and footer == notice_footer:
+                        is_lockdown_notice = True
+                        break
+
                 if not is_lockdown_notice:
                     continue
 
+                if not permissions.manage_messages:
+                    failed += 1
+                    print(f"[LOCKDOWN CLEANUP] Missing Manage Messages in #{channel.name}")
+                    break
+
                 try:
-                    await message.delete(reason="Remove Ruins SMP lockdown maintenance notice")
+                    await message.delete(reason=f"Remove Ruins SMP lockdown notice requested by {ctx.author}")
                     deleted += 1
+                    await asyncio.sleep(0.15)
                 except (discord.Forbidden, discord.HTTPException) as error:
                     failed += 1
-                    print(f"[LOCKDOWN CLEANUP] Could not delete notice in #{channel.name}: {error}")
+                    print(f"[LOCKDOWN CLEANUP] Could not delete message {message.id} in #{channel.name}: {error}")
+
         except (discord.Forbidden, discord.HTTPException) as error:
             skipped += 1
             print(f"[LOCKDOWN CLEANUP] Could not inspect #{channel.name}: {error}")
+        except Exception as error:
+            failed += 1
+            print(f"[LOCKDOWN CLEANUP] Unexpected error in #{channel.name}: {type(error).__name__}: {error}")
 
-    await ctx.reply(
-        f"🧹 Lockdown notice cleanup finished. Deleted: **{deleted}** | "
-        f"Channels I couldn't inspect: **{skipped}** | Failed deletions: **{failed}**. "
-        "Only the latest 10 messages in each text channel were checked.",
-        mention_author=False,
+    result = (
+        "🧹 **Lockdown notice cleanup finished.**\n"
+        f"Channels checked: **{scanned}** / **{len(ctx.guild.text_channels)}**\n"
+        f"Lockdown messages deleted: **{deleted}**\n"
+        f"Channels skipped (missing access): **{skipped}**\n"
+        f"Failures: **{failed}**\n"
+        "Checked the 10 newest messages separately in each text channel."
     )
+    try:
+        await ctx.reply(result, mention_author=False)
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[LOCKDOWN CLEANUP] Could not send command result: {error}")
 
 
 @bot.command(name="unlockdown")
