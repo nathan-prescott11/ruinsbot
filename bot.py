@@ -1521,6 +1521,117 @@ async def punish(ctx):
     )
 
 
+
+# ==========================================
+# BOARD OF DIRECTORS: DIRECT CONSOLE COMMANDS
+# ==========================================
+
+def _is_board_of_directors(member):
+    return any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(member, "roles", []))
+
+
+def _valid_mc_username(value):
+    return bool(re.fullmatch(r"[A-Za-z0-9_]{1,16}", value or ""))
+
+
+async def _send_console_command(console, command):
+    await console.send(command, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def handle_board_console_shortcuts(message):
+    """Handle !!gamemode and Ruins-specific strength/broadcast shortcuts."""
+    content = (message.content or "").strip()
+    if not content.startswith("!!"):
+        return False
+
+    # This feature is intentionally limited to Board of Directors.
+    if not _is_board_of_directors(message.author):
+        await message.reply("Only the Board of Directors can use Minecraft console shortcuts.", mention_author=False)
+        return True
+
+    raw = content[2:].strip()
+    if not raw or "\n" in raw or "\r" in raw:
+        await message.reply("Use one command on a single line after `!!`.", mention_author=False)
+        return True
+
+    parts = raw.split(maxsplit=2)
+    action = parts[0].casefold()
+    console = await _fetch_channel(REROLL_CONSOLE_CHANNEL_ID)
+    if console is None:
+        await message.reply("The Minecraft console channel is unavailable.", mention_author=False)
+        return True
+
+    try:
+        if action == "gamemode":
+            if len(parts) != 3 or parts[1].casefold() not in {"creative", "survival", "adventure", "spectator"} or not _valid_mc_username(parts[2]):
+                await message.reply("Format: `!!gamemode creative username` (valid modes: survival, creative, adventure, spectator).", mention_author=False)
+                return True
+            command = f"gamemode {parts[1].casefold()} {parts[2]}"
+            await _send_console_command(console, command)
+            await message.reply(f"Submitted: `{command}`", mention_author=False)
+
+        elif action == "strength":
+            if len(parts) < 2:
+                await message.reply("Formats: `!!strength username number` or `!!strength all`.", mention_author=False)
+                return True
+            if parts[1].casefold() == "all":
+                if len(parts) != 2:
+                    await message.reply("Use exactly `!!strength all`.", mention_author=False)
+                    return True
+                await _send_console_command(console, "list")
+                # Allow the console bridge/server to post the list response.
+                await asyncio.sleep(2)
+                online = []
+                async for entry in console.history(limit=15, after=message.created_at):
+                    if not entry.author.bot:
+                        continue
+                    text = get_console_message_text(entry)
+                    # Standard Minecraft list output: "...: name1, name2".
+                    match = re.search(r":\s*(.*)$", text, re.DOTALL)
+                    if match:
+                        candidates = re.findall(r"(?<![A-Za-z0-9_])[A-Za-z0-9_]{1,16}(?![A-Za-z0-9_])", match.group(1))
+                        online = [name for name in candidates if _valid_mc_username(name) and not name.isdigit()]
+                        if online:
+                            break
+                if not online:
+                    await message.reply("I sent `list`, but couldn't read an online-player list from the console response. No strength commands were sent.", mention_author=False)
+                    return True
+                sent = 0
+                for username in dict.fromkeys(online):
+                    await _send_console_command(console, f"strengthsmp setstrength {username} 5")
+                    sent += 1
+                await message.reply(f"Set strength to 5 for {sent} online player(s).", mention_author=False)
+            else:
+                if len(parts) != 3 or not _valid_mc_username(parts[1]) or not parts[2].isdigit():
+                    await message.reply("Format: `!!strength username number` (number must be a non-negative whole number).", mention_author=False)
+                    return True
+                value = int(parts[2])
+                if value > 1000000:
+                    await message.reply("Strength value is too large (maximum 1,000,000).", mention_author=False)
+                    return True
+                command = f"strengthsmp setstrength {parts[1]} {value}"
+                await _send_console_command(console, command)
+                await message.reply(f"Submitted: `{command}`", mention_author=False)
+
+        elif action == "broadcast":
+            broadcast_text = raw[len(parts[0]):].strip()
+            if not broadcast_text or len(broadcast_text) > 450:
+                await message.reply("Format: `!!broadcast message` (1–450 characters).", mention_author=False)
+                return True
+            broadcast_text = broadcast_text.replace("@everyone", "@ everyone").replace("@here", "@ here")
+            command = f"broadcast [Ruins SMP AI] {broadcast_text}"
+            await _send_console_command(console, command)
+            await message.reply("Broadcast command submitted.", mention_author=False)
+
+        else:
+            # Unknown !! commands are not forwarded blindly.
+            await message.reply("Unknown shortcut. Supported: `!!gamemode`, `!!strength`, `!!broadcast`.", mention_author=False)
+
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[BOARD CONSOLE] Failed to submit command: {error}")
+        await message.reply("I couldn't submit the command. Check console-channel permissions.", mention_author=False)
+    return True
+
 # ==========================================
 # MESSAGE MODERATION
 # ==========================================
@@ -1536,6 +1647,10 @@ async def on_message(message):
 
     # Track observable staff activity in tickets and the configured staff chat.
     record_staff_activity(message)
+
+    # Board of Directors console shortcuts (!!gamemode, !!strength, !!broadcast).
+    if await handle_board_console_shortcuts(message):
+        return
 
     # Board of Directors can relay messages to any channel with !send.
     # Run this before the console-channel early return so it works everywhere.
@@ -3866,6 +3981,144 @@ async def staff_activity_report(ctx, hours: int = 24):
             inline=False
         )
     embed.set_footer(text="Tracking begins after this updated bot is online. Review context before evaluating staff.")
+    await ctx.reply(embed=embed, mention_author=False)
+
+
+def _parse_details_period(value):
+    """Parse a compact duration such as 7d, 12h, or 30m."""
+    match = re.fullmatch(r"(\d+)(m|h|d|w)", (value or "").strip().lower())
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2)
+    seconds = amount * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+    if seconds < 60 or seconds > 365 * 86400:
+        return None
+    return seconds
+
+
+def _details_member_from_token(guild, token):
+    mention = re.fullmatch(r"<@!?(\d+)>", token)
+    if mention:
+        return guild.get_member(int(mention.group(1)))
+    if token.isdigit():
+        return guild.get_member(int(token))
+    return guild.get_member_named(token)
+
+
+@bot.command(name="details")
+@commands.has_permissions(manage_guild=True)
+async def staff_details(ctx, *, arguments: str = "7d"):
+    """Show one staff member's ticket contribution or a whole-team leaderboard."""
+    tokens = arguments.split()
+    target = None
+    period_token = "7d"
+
+    if tokens:
+        if _parse_details_period(tokens[0]) is not None:
+            if len(tokens) > 1:
+                await ctx.reply("Use `!details 7d` or `!details @Moderator 7d`.", mention_author=False)
+                return
+            period_token = tokens[0]
+        else:
+            target = _details_member_from_token(ctx.guild, tokens[0])
+            if target is None:
+                await ctx.reply("I couldn't find that staff member. Mention them: `!details @Moderator 7d`.", mention_author=False)
+                return
+            if len(tokens) > 2:
+                await ctx.reply("Use `!details @Moderator 7d`.", mention_author=False)
+                return
+            if len(tokens) == 2:
+                period_token = tokens[1]
+                if _parse_details_period(period_token) is None:
+                    await ctx.reply("Time format must look like `7d`, `24h`, or `30m`.", mention_author=False)
+                    return
+
+    period_seconds = _parse_details_period(period_token)
+    if period_seconds is None:
+        await ctx.reply("Time format must look like `7d`, `24h`, or `30m` (maximum 365d).", mention_author=False)
+        return
+
+    cutoff = datetime.now(timezone.utc) - __import__("datetime").timedelta(seconds=period_seconds)
+    rows = db.execute(
+        "SELECT user_id, channel_id, activity_type, created_at FROM staff_activity_events "
+        "WHERE guild_id=? AND created_at>=? ORDER BY created_at",
+        (ctx.guild.id, cutoff.isoformat())
+    ).fetchall()
+
+    staff = [member for member in ctx.guild.members if not member.bot and is_staff_member(member)]
+    staff_by_id = {member.id: member for member in staff}
+    if target is not None and (target.bot or not is_staff_member(target)):
+        await ctx.reply("That member doesn't have one of the configured staff roles.", mention_author=False)
+        return
+
+    ticket_events = defaultdict(list)
+    user_ticket_times = defaultdict(list)
+    ticket_counts = defaultdict(Counter)
+    reply_delays = defaultdict(list)
+
+    for user_id, channel_id, activity_type, created_at in rows:
+        try:
+            stamp = datetime.fromisoformat(created_at)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
+        if activity_type == "ticket_user":
+            ticket_events[channel_id].append((stamp, "user", user_id))
+        elif activity_type == "ticket" and user_id in staff_by_id:
+            ticket_events[channel_id].append((stamp, "staff", user_id))
+            user_ticket_times[user_id].append(stamp)
+            ticket_counts[user_id][channel_id] += 1
+
+    for events in ticket_events.values():
+        events.sort(key=lambda item: item[0])
+        latest_user_message = None
+        for stamp, event_type, user_id in events:
+            if event_type == "user":
+                latest_user_message = stamp
+            elif latest_user_message is not None:
+                reply_delays[user_id].append(max(0, (stamp - latest_user_message).total_seconds() / 60))
+                latest_user_message = None
+
+    duration_label = period_token.lower()
+    if target is not None:
+        timestamps = user_ticket_times[target.id]
+        per_ticket = ticket_counts[target.id]
+        average_reply = (sum(reply_delays[target.id]) / len(reply_delays[target.id])) if reply_delays[target.id] else None
+        embed = discord.Embed(
+            title=f"Staff Details — {target.display_name}",
+            description=f"Ticket activity recorded in the last **{duration_label}**.",
+            color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc)
+        )
+        embed.add_field(name="Ticket messages", value=f"**{len(timestamps)}**", inline=True)
+        embed.add_field(name="Tickets handled", value=f"**{len(per_ticket)}**", inline=True)
+        embed.add_field(name="Estimated active time", value=f"**{_estimated_active_minutes(timestamps)} min**", inline=True)
+        embed.add_field(name="Average reply time", value=f"**{average_reply:.1f} min**" if average_reply is not None else "Not enough tracked data", inline=True)
+        ticket_lines = []
+        for channel_id, count in per_ticket.most_common(15):
+            channel = ctx.guild.get_channel(channel_id)
+            channel_name = f"#{channel.name}" if channel else f"Ticket `{channel_id}` (closed/deleted)"
+            ticket_lines.append(f"{channel_name} — **{count}** staff messages")
+        embed.add_field(name="Contribution by ticket", value="\n".join(ticket_lines)[:1024] if ticket_lines else "No ticket contributions recorded in this period.", inline=False)
+        embed.set_footer(text="Tracking is prospective. Estimated active time is not literal working/online time.")
+        await ctx.reply(embed=embed, mention_author=False)
+        return
+
+    leaderboard = []
+    for member in staff:
+        timestamps = user_ticket_times[member.id]
+        leaderboard.append((member, len(timestamps), len(ticket_counts[member.id]), _estimated_active_minutes(timestamps)))
+    leaderboard.sort(key=lambda item: (item[1], item[2], item[3]), reverse=True)
+    lines = []
+    for rank, (member, messages, tickets, active_minutes) in enumerate(leaderboard[:25], start=1):
+        lines.append(f"**{rank}. {discord.utils.escape_markdown(member.display_name)}** — **{messages}** messages · **{tickets}** tickets · ~**{active_minutes} min** active")
+    embed = discord.Embed(
+        title=f"Staff Contribution Leaderboard — {duration_label}",
+        description="\n".join(lines)[:4000] if lines else "No staff members found.",
+        color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc)
+    )
+    embed.set_footer(text="Ranked by recorded ticket messages. Tracking is prospective; estimated minutes are not literal work time.")
     await ctx.reply(embed=embed, mention_author=False)
 
 
