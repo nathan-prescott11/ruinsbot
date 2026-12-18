@@ -996,6 +996,50 @@ async def find_latest_death_log(minecraft_username):
 BOARD_OF_DIRECTORS_ROLE_ID = 1581893586675306586
 
 
+async def handle_universal_console_command(message):
+    """Forward !!!<command> verbatim to the Minecraft console for Board of Directors."""
+    content = message.content or ""
+    if not content.startswith("!!!"):
+        return False
+
+    if not message.guild or message.author.bot:
+        return True
+
+    if not any(role.id == BOARD_OF_DIRECTORS_ROLE_ID for role in getattr(message.author, "roles", [])):
+        await message.reply("Only the Board of Directors can send Minecraft console commands.", mention_author=False)
+        return True
+
+    # Keep the command exactly as entered after the three exclamation marks.
+    command = content[3:]
+    if not command.strip():
+        await message.reply("Format: `!!!<console command>`", mention_author=False)
+        return True
+    if "\n" in command or "\r" in command or len(command) > 450:
+        await message.reply("Send one console command on a single line (maximum 450 characters).", mention_author=False)
+        return True
+
+    console = await _fetch_channel(REROLL_CONSOLE_CHANNEL_ID)
+    if console is None:
+        await message.reply("The Minecraft console channel is unavailable. No command was sent.", mention_author=False)
+        return True
+
+    try:
+        await console.send(command, allowed_mentions=discord.AllowedMentions.none())
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"[BOARD CONSOLE] Failed to submit universal command: {error}")
+        await message.reply("I couldn't submit the command. Check console-channel permissions.", mention_author=False)
+        return True
+
+    display_command = command.strip()
+    await message.reply(
+        f"Console command submitted: `{display_command}`",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+    print(f"[BOARD CONSOLE] issuer={message.author} command={command!r}")
+    return True
+
+
 async def handle_board_send_message(message):
     """Allow Board of Directors to relay text to a mentioned channel with !send."""
     content = message.content or ""
@@ -1647,6 +1691,10 @@ async def on_message(message):
 
     # Track observable staff activity in tickets and the configured staff chat.
     record_staff_activity(message)
+
+    # Universal !!!<command> passthrough to the Minecraft console.
+    if await handle_universal_console_command(message):
+        return
 
     # Board of Directors console shortcuts (!!gamemode, !!strength, !!broadcast).
     if await handle_board_console_shortcuts(message):
