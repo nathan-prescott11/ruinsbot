@@ -78,12 +78,6 @@ ANTI_NUKE_CONTROLLER_USER_ID = 1318476127135731765
 ANTI_NUKE_TARGET_GUILD_ID = 1576246437795201165
 # General chat channel where the controller can issue the Anti-Nuke stop phrase.
 ANTI_NUKE_STOP_CHANNEL_ID = int(os.getenv("ANTI_NUKE_STOP_CHANNEL_ID", "1576247117180178613"))
-# Comma-separated role IDs that should be removed from a suspected compromised
-# human administrator during an Anti-Nuke lockdown.
-ANTI_NUKE_ADMIN_ROLE_IDS = {
-    int(value.strip()) for value in os.getenv("ANTI_NUKE_ADMIN_ROLE_IDS", "").split(",")
-    if value.strip().isdigit()
-}
 ANTI_NUKE_EXEMPT_USER_IDS = {
     int(value.strip()) for value in os.getenv("ANTI_NUKE_EXEMPT_USER_IDS", "").split(",")
     if value.strip().isdigit()
@@ -348,9 +342,6 @@ ANTI_NUKE_WINDOWS = {
     "bot_add": (3, 300),
     "channel_delete": (3, 300),
     "channel_create": (5, 180),
-    "role_delete": (2, 180),
-    "role_update": (3, 180),
-    "member_role_update": (5, 180),
 }
 
 # Cached rules loaded from the configured Discord rules channel.
@@ -1859,6 +1850,11 @@ async def on_message(message):
             return
 
     await bot.process_commands(message)
+
+
+@bot.command(name="ip")
+async def ip_command(ctx):
+    await ctx.send("**Ruins SMP IP:** `amber-isle-2d74.kixa.host`")
 
 
 # ==========================================
@@ -3635,6 +3631,53 @@ async def server_lockdown_command(ctx):
     await progress.edit(content=None, embed=summary)
 
 
+@bot.command(name="cleanuplockdown")
+async def cleanup_lockdown_command(ctx):
+    """Delete this bot's lockdown notice only when it appears in the latest 10 messages per text channel."""
+    if not board_of_directors_only(ctx):
+        await ctx.reply("Only the Board of Directors can use `!cleanuplockdown`.", mention_author=False)
+        return
+
+    if ctx.guild is None:
+        await ctx.reply("This command can only be used inside the Ruins SMP server.", mention_author=False)
+        return
+
+    notice_title = "🔒 RUINS SMP | SERVER MAINTENANCE"
+    deleted = skipped = failed = 0
+
+    for channel in ctx.guild.text_channels:
+        try:
+            # Inspect only the 10 newest messages in each text channel.
+            async for message in channel.history(limit=10, oldest_first=False):
+                if message.author.id != bot.user.id:
+                    continue
+
+                is_lockdown_notice = any(
+                    embed.title == notice_title
+                    and (embed.footer.text or "") == "RUINS SMP • Official Maintenance Notice"
+                    for embed in message.embeds
+                )
+                if not is_lockdown_notice:
+                    continue
+
+                try:
+                    await message.delete(reason="Remove Ruins SMP lockdown maintenance notice")
+                    deleted += 1
+                except (discord.Forbidden, discord.HTTPException) as error:
+                    failed += 1
+                    print(f"[LOCKDOWN CLEANUP] Could not delete notice in #{channel.name}: {error}")
+        except (discord.Forbidden, discord.HTTPException) as error:
+            skipped += 1
+            print(f"[LOCKDOWN CLEANUP] Could not inspect #{channel.name}: {error}")
+
+    await ctx.reply(
+        f"🧹 Lockdown notice cleanup finished. Deleted: **{deleted}** | "
+        f"Channels I couldn't inspect: **{skipped}** | Failed deletions: **{failed}**. "
+        "Only the latest 10 messages in each text channel were checked.",
+        mention_author=False,
+    )
+
+
 @bot.command(name="unlockdown")
 async def server_unlockdown_command(ctx):
     """Restore the exact channel overwrites saved by !lockdown."""
@@ -4765,40 +4808,6 @@ async def ping_controller_five_times(guild, message):
             await asyncio.sleep(1)
 
 
-async def emergency_admin_role_lockdown(guild, reason):
-    """Reversibly remove Administrator permission from manageable roles in this guild."""
-    me = guild.me
-    if me is None or not me.guild_permissions.manage_roles:
-        await anti_nuke_alert(guild, "Emergency lockdown failed", "The bot needs Manage Roles to remove Administrator permission from roles.")
-        return
-
-    changed = []
-    skipped = []
-    for role in guild.roles:
-        if role.is_default() or not role.permissions.administrator:
-            continue
-        if role >= me.top_role or role.managed:
-            skipped.append(f"{role.name} (`{role.id}`)")
-            continue
-        updated = role.permissions
-        updated.administrator = False
-        try:
-            await role.edit(
-                permissions=updated,
-                reason=f"Anti-Nuke emergency lockdown: {reason}"
-            )
-            changed.append(f"{role.name} (`{role.id}`)")
-        except discord.HTTPException as error:
-            skipped.append(f"{role.name} (`{role.id}`): {error}")
-
-    details = (
-        "**Administrator permission disabled on:** " + (", ".join(changed) if changed else "None") + "\n"
-        "**Could not change (hierarchy/managed/API):** " + (", ".join(skipped) if skipped else "None") + "\n"
-        "This is a reversible role-permission lockdown, not a member ban. Restore permissions manually after reviewing the incident."
-    )
-    await anti_nuke_alert(guild, "Emergency admin-role lockdown completed", details)
-
-
 async def anti_nuke_announcement(guild, content, ping_everyone=False, embed=None):
     channel = guild.get_channel(ANNOUNCEMENT_CHANNEL_ID)
     if channel is None:
@@ -4861,9 +4870,6 @@ async def anti_nuke_audit_listener(entry):
         discord.AuditLogAction.bot_add: "bot_add",
         discord.AuditLogAction.channel_delete: "channel_delete",
         discord.AuditLogAction.channel_create: "channel_create",
-        discord.AuditLogAction.role_delete: "role_delete",
-        discord.AuditLogAction.role_update: "role_update",
-        discord.AuditLogAction.member_role_update: "member_role_update",
     }
     action_key = action_map.get(entry.action)
     if not action_key:
@@ -5019,8 +5025,9 @@ async def anti_nuke_audit_listener(entry):
     if me is None:
         return
 
-    # If the audit-log executor is itself a bot, try to kick it. Do not return:
-    # the SMP admin-role lockdown must still run for bot executors as well.
+    # If the audit-log executor is itself a bot, try to kick it.
+    # Role creation, deletion, edits, and member role changes are not monitored
+    # or acted on by Anti-Nuke.
     if actor.bot and ANTI_NUKE_KICK_BOTS:
         if me.guild_permissions.kick_members and actor.top_role < me.top_role:
             try:
@@ -5030,21 +5037,6 @@ async def anti_nuke_audit_listener(entry):
                 await anti_nuke_alert(guild, "Could not remove suspected bot", f"Bot `{actor.id}` could not be kicked: {error}")
         else:
             await anti_nuke_alert(guild, "Could not remove suspected bot", f"Bot `{actor.id}` is not manageable by this bot or Kick Members is missing.")
-
-    # The trigger may come from any guild, but the role lockdown is deliberately
-    # scoped to the configured SMP guild and runs for human AND bot executors.
-    target_guild = bot.get_guild(ANTI_NUKE_TARGET_GUILD_ID)
-    if target_guild is None:
-        await anti_nuke_alert(
-            guild,
-            "Emergency admin-role lockdown unavailable",
-            f"The trigger came from guild `{guild.id}`, but target guild `{ANTI_NUKE_TARGET_GUILD_ID}` is not available to the bot."
-        )
-        return
-    await emergency_admin_role_lockdown(
-        target_guild,
-        f"{action_key} threshold reached in monitoring guild {guild.id}; executor {actor_id}"
-    )
 
 
 # ==========================================
@@ -5090,7 +5082,7 @@ async def on_ready():
 
     if not MODERATOR_ROLE_ID:
         print("[AI] MODERATOR_ROLE_ID is not configured; staff alerts will not ping a role.")
-    print(f"[ANTI-NUKE] {'ENABLED' if ANTI_NUKE_ENABLED else 'DISABLED'}; monitoring all joined guilds; emergency role lockdown target: {ANTI_NUKE_TARGET_GUILD_ID}")
+    print(f"[ANTI-NUKE] {'ENABLED' if ANTI_NUKE_ENABLED else 'DISABLED'}; monitoring bans, kicks, bot additions, and channel changes; role changes are ignored")
     print("[SAFEGUARD] Warning escalation is enabled; moderator-role messages in the staff review channel cancel pending safeguards.")
     print("--------------------------------")
 
