@@ -2192,6 +2192,20 @@ def record_staff_activity(message):
         return
     staff_author = is_staff_member(message.author)
     if is_ticket_channel(message.channel):
+        # Preserve the author of the first non-command human message in each ticket.
+        # This is stored separately so reports can still show it after the ticket is deleted.
+        first_message = db.execute(
+            "SELECT 1 FROM staff_activity_events WHERE guild_id=? AND channel_id=? "
+            "AND activity_type='ticket_first_message' LIMIT 1",
+            (message.guild.id, message.channel.id)
+        ).fetchone()
+        if not first_message:
+            db.execute(
+                "INSERT INTO staff_activity_events (guild_id,user_id,channel_id,activity_type,created_at) "
+                "VALUES (?,?,?,?,?)",
+                (message.guild.id, message.author.id, message.channel.id, "ticket_first_message",
+                 message.created_at.astimezone(timezone.utc).isoformat())
+            )
         activity_type = "ticket" if staff_author else "ticket_user"
     elif message.channel.id == REROLL_STAFF_CHAT_CHANNEL_ID and staff_author:
         activity_type = "staff_chat"
@@ -4071,6 +4085,13 @@ async def staff_details(ctx, *, arguments: str = "7d"):
             user_ticket_times[user_id].append(stamp)
             ticket_counts[user_id][channel_id] += 1
 
+    first_message_rows = db.execute(
+        "SELECT channel_id, user_id FROM staff_activity_events "
+        "WHERE guild_id=? AND activity_type='ticket_first_message'",
+        (ctx.guild.id,)
+    ).fetchall()
+    first_message_by_channel = {channel_id: user_id for channel_id, user_id in first_message_rows}
+
     for events in ticket_events.values():
         events.sort(key=lambda item: item[0])
         latest_user_message = None
@@ -4099,26 +4120,30 @@ async def staff_details(ctx, *, arguments: str = "7d"):
         for channel_id, count in per_ticket.most_common(15):
             channel = ctx.guild.get_channel(channel_id)
             channel_name = f"#{channel.name}" if channel else f"Ticket `{channel_id}` (closed/deleted)"
-            ticket_lines.append(f"{channel_name} — **{count}** staff messages")
-        embed.add_field(name="Contribution by ticket", value="\n".join(ticket_lines)[:1024] if ticket_lines else "No ticket contributions recorded in this period.", inline=False)
-        embed.set_footer(text="Tracking is prospective. Estimated active time is not literal working/online time.")
+            first_user_id = first_message_by_channel.get(channel_id)
+            first_member = ctx.guild.get_member(first_user_id) if first_user_id else None
+            first_label = first_member.mention if first_member else (f"`{first_user_id}`" if first_user_id else "Not recorded")
+            ticket_lines.append(f"{channel_name} — **{count}** staff messages · first message: {first_label}")
+        embed.add_field(name="Contribution by ticket / first message", value="\n".join(ticket_lines)[:1024] if ticket_lines else "No ticket contributions recorded in this period.", inline=False)
+        embed.set_footer(text="Active time is estimated from recorded staff messages, not actual online time.")
         await ctx.reply(embed=embed, mention_author=False)
         return
 
     leaderboard = []
     for member in staff:
         timestamps = user_ticket_times[member.id]
-        leaderboard.append((member, len(timestamps), len(ticket_counts[member.id]), _estimated_active_minutes(timestamps)))
+        first_messages = sum(1 for channel_id in ticket_counts[member.id] if first_message_by_channel.get(channel_id) == member.id)
+        leaderboard.append((member, len(timestamps), len(ticket_counts[member.id]), _estimated_active_minutes(timestamps), first_messages))
     leaderboard.sort(key=lambda item: (item[1], item[2], item[3]), reverse=True)
     lines = []
-    for rank, (member, messages, tickets, active_minutes) in enumerate(leaderboard[:25], start=1):
-        lines.append(f"**{rank}. {discord.utils.escape_markdown(member.display_name)}** — **{messages}** messages · **{tickets}** tickets · ~**{active_minutes} min** active")
+    for rank, (member, messages, tickets, active_minutes, first_messages) in enumerate(leaderboard[:25], start=1):
+        lines.append(f"**{rank}. {discord.utils.escape_markdown(member.display_name)}** — **{messages}** messages · **{tickets}** tickets · **{first_messages}** first messages · ~**{active_minutes} min** active")
     embed = discord.Embed(
         title=f"Staff Contribution Leaderboard — {duration_label}",
         description="\n".join(lines)[:4000] if lines else "No staff members found.",
         color=discord.Color.blurple(), timestamp=datetime.now(timezone.utc)
     )
-    embed.set_footer(text="Ranked by recorded ticket messages. Tracking is prospective; estimated minutes are not literal work time.")
+    embed.set_footer(text="Ranked by recorded ticket messages. First-message counts show staff who sent the first tracked message in a ticket; active minutes are estimates.")
     await ctx.reply(embed=embed, mention_author=False)
 
 
